@@ -132,11 +132,9 @@ impl RenderApp {
         frame: &FrameGlyphBuffer,
         terminal_contents: &HashMap<crate::terminal::TerminalId, crate::terminal::TerminalContent>,
     ) -> (Vec<FrameGlyph>, FrameFaceMap) {
-        let cell_w = frame.char_width;
-        let cell_h = frame.char_height;
-        let font_size = frame.font_pixel_size;
-        let ascent = cell_h * 0.8;
         let default_font = frame.default_resolved_font();
+        let (cell_w, cell_h, ascent) = terminal_cell_metrics(frame, default_font);
+        let font_size = frame.font_pixel_size;
         // The terminal's default foreground/background are the frame's, so a
         // theme change repaints the terminal with the rest of the editor.
         let (theme_fg, theme_bg) = terminal_theme_colors(frame);
@@ -257,10 +255,8 @@ impl RenderApp {
     ) -> (Vec<FrameGlyph>, FrameFaceMap) {
         let mut glyphs = Vec::new();
         let mut faces = rustc_hash::FxHashMap::default();
-        let cell_w = frame.char_width;
-        let cell_h = frame.char_height;
-        let ascent = cell_h * 0.8;
         let default_font = frame.default_resolved_font();
+        let (cell_w, cell_h, ascent) = terminal_cell_metrics(frame, default_font);
         let (theme_fg, theme_bg) = terminal_theme_colors(frame);
 
         for id in ordered_terminal_ids {
@@ -655,24 +651,27 @@ impl RenderApp {
 
         // Get frame font metrics for terminal cell sizing.
         // These come from FRAME_COLUMN_WIDTH / FRAME_LINE_HEIGHT / FRAME_FONT->pixel_size.
-        let (cell_w, cell_h, font_size, default_font, theme_fg, theme_bg) = if let Some(frame) = self
-            .frame_windows
-            .primary_window()
-            .and_then(|ws| ws.render.compositor.current_frame.as_ref())
-        {
-            let (theme_fg, theme_bg) = terminal_theme_colors(frame);
-            (
-                frame.char_width,
-                frame.char_height,
-                frame.font_pixel_size,
-                frame.default_resolved_font().cloned(),
-                theme_fg,
-                theme_bg,
-            )
-        } else {
-            (8.0, 16.0, 14.0, None, Color::WHITE, Color::BLACK)
-        };
-        let ascent = cell_h * 0.8;
+        let (cell_w, cell_h, ascent, font_size, default_font, theme_fg, theme_bg) =
+            if let Some(frame) = self
+                .frame_windows
+                .primary_window()
+                .and_then(|ws| ws.render.compositor.current_frame.as_ref())
+            {
+                let (theme_fg, theme_bg) = terminal_theme_colors(frame);
+                let default_font = frame.default_resolved_font();
+                let (cell_w, cell_h, ascent) = terminal_cell_metrics(frame, default_font);
+                (
+                    cell_w,
+                    cell_h,
+                    ascent,
+                    frame.font_pixel_size,
+                    default_font.cloned(),
+                    theme_fg,
+                    theme_bg,
+                )
+            } else {
+                (8.0, 16.0, 12.8, 14.0, None, Color::WHITE, Color::BLACK)
+            };
 
         // A window terminal follows a visible window displaying its owning
         // buffer. Prefer the selected one when the same buffer is shown more
@@ -683,12 +682,14 @@ impl RenderApp {
                 let Some(frame) = window_state.render.compositor.current_frame.as_ref() else {
                     return;
                 };
+                let default_font = frame.default_resolved_font();
+                let (pitch, row_height, _) = terminal_cell_metrics(frame, default_font);
                 for info in frame.window_infos.iter().filter(|info| !info.is_minibuffer) {
                     let layout = (
                         info.selected,
                         Self::window_text_body(info),
-                        frame.char_width,
-                        frame.char_height,
+                        pitch,
+                        row_height,
                     );
                     window_layouts
                         .entry(info.buffer_id)
@@ -1114,6 +1115,32 @@ fn terminal_theme_colors(frame: &FrameGlyphBuffer) -> (Color, Color) {
         }
     };
     (fg, bg)
+}
+
+/// Terminal cell geometry: pitch, row height, and baseline.
+///
+/// A terminal cell is one *advance* of the cell font, not the frame's column
+/// width. The renderer draws every cell's glyph at the font's own advance, so
+/// laying cells out on a different pitch leaves a sub-pixel gap or overlap per
+/// cell that accumulates along a row and shreds tiling characters (box
+/// drawing, block elements) even though ordinary text still looks fine.
+#[cfg(feature = "neo-term")]
+fn terminal_cell_metrics(
+    frame: &FrameGlyphBuffer,
+    default_font: Option<&ResolvedFont>,
+) -> (f32, f32, f32) {
+    let cell_w = default_font
+        .map(|font| font.space_advance_px)
+        .filter(|advance| *advance > 0.0)
+        .unwrap_or(frame.char_width);
+    let cell_h = frame.char_height;
+    // The font's own ascent keeps box/block glyphs and CJK on the same
+    // baseline; the 0.8[x] fallback is only for frames without a resolved font.
+    let ascent = default_font
+        .map(|font| font.ascent_px)
+        .filter(|ascent| *ascent > 0.0)
+        .unwrap_or(cell_h * 0.8);
+    (cell_w, cell_h, ascent)
 }
 
 /// Deterministic candidate face id for a terminal cell's complete paint key.
