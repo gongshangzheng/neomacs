@@ -34,6 +34,7 @@ fn terminal_glyph_expansion_uses_frame_metrics() {
             }],
             cols: 2,
             rows: 1,
+            palette: *crate::terminal::colors::DEFAULT_PALETTE,
             cursor: RenderCursor {
                 col: 0,
                 row: 0,
@@ -149,6 +150,7 @@ fn window_terminal_is_clipped_to_windows_displaying_its_owner_buffer() {
             cells: Vec::new(),
             cols: 10,
             rows: 3,
+            palette: *crate::terminal::colors::DEFAULT_PALETTE,
             cursor: RenderCursor {
                 col: 0,
                 row: 0,

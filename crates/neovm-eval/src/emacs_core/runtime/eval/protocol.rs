@@ -1088,6 +1088,15 @@ pub trait DisplayHost {
     ) -> Result<(), String> {
         Err("neo-term is unsupported by this display host".to_owned())
     }
+    /// Replace the terminal's 16 ANSI colors as sRGB bytes, ordered like SGR
+    /// 30-37/90-97.  `None` restores the built-in xterm palette.
+    fn set_terminal_palette(
+        &self,
+        _id: TerminalId,
+        _palette: Option<[[u8; 3]; 16]>,
+    ) -> Result<(), String> {
+        Err("neo-term is unsupported by this display host".to_owned())
+    }
     fn terminal_text(&self, _id: TerminalId) -> Result<Option<String>, String> {
         Err("neo-term is unsupported by this display host".to_owned())
     }

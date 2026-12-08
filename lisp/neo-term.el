@@ -20,6 +20,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'color)
 
 (defgroup neo-term nil
   "GPU-accelerated terminal emulator."
@@ -41,6 +42,21 @@
   :type 'integer
   :group 'neo-term)
 
+(defcustom neo-term-palette nil
+  "The 16 ANSI colors neo-term draws, or nil to derive them from the theme.
+Each entry is a \"#RRGGBB\" string, in the standard ANSI order: black,
+red, green, yellow, blue, magenta, cyan, white, then the same eight in
+their bright variants.
+
+When nil, neo-term prefers the theme's `ansi-color-*' faces.  This build
+defines none of them, so what actually happens is that the built-in xterm
+colors are desaturated and re-lit to match the frame (see
+`neo-term--theme-fitted-palette'), which is what keeps a terminal from
+shouting pure red and magenta inside a muted theme."
+  :type '(choice (const :tag "Follow theme" nil)
+                 (repeat :tag "Palette" string))
+  :group 'neo-term)
+
 (defvar neo-term--terminals (make-hash-table :test 'eql)
   "Hash table mapping terminal-id to terminal info plists.")
 
@@ -58,6 +74,8 @@
                   (terminal-id))
 (declare-function neomacs-terminal-set-float "neovm-core"
                   (terminal-id x y opacity))
+(declare-function neomacs-terminal-set-palette "neovm-core"
+                  (terminal-id colors))
 (declare-function neomacs-terminal-get-text "neovm-core"
                   (terminal-id))
 
@@ -67,6 +85,131 @@
       (bound-and-true-p explicit-shell-file-name)
       (getenv "SHELL")
       "/bin/sh"))
+
+(defconst neo-term--builtin-palette
+  '("#000000" "#cd0000" "#00cd00" "#cdcd00" "#0000ee" "#cd00cd" "#00cdcd" "#e5e5e5"
+    "#7f7f7f" "#ff0000" "#00ff00" "#ffff00" "#5c5cff" "#ff00ff" "#00ffff" "#ffffff")
+  "neo-term's built-in xterm 16-color palette.
+Mirrors `DEFAULT_PALETTE' in neomacs-display-runtime's terminal/colors.rs.")
+
+(defconst neo-term--ansi-faces
+  '(ansi-color-black ansi-color-red ansi-color-green ansi-color-yellow
+    ansi-color-blue ansi-color-magenta ansi-color-cyan ansi-color-white
+    ansi-color-bright-black ansi-color-bright-red ansi-color-bright-green
+    ansi-color-bright-yellow ansi-color-bright-blue ansi-color-bright-magenta
+    ansi-color-bright-cyan ansi-color-bright-white)
+  "ANSI color faces, in palette order.
+
+These are NOT guaranteed to exist: neomacs currently defines no
+`ansi-color-*' face at all, and `face-attribute' signals `Invalid face'
+for an undefined face.  Always probe with `facep' first.")
+
+(defconst neo-term--saturation-scale 0.62
+  "How much of the built-in palette's saturation the derived palette keeps.")
+
+(defconst neo-term--dark-lightness '(0.60 . 0.80)
+  "Lightness range for ANSI colors on a dark frame.")
+
+(defconst neo-term--light-lightness '(0.28 . 0.46)
+  "Lightness range for ANSI colors on a light frame.")
+
+(defconst neo-term--bright-lightness-bump 0.06
+  "Lightness added to the bright eight after clamping.")
+
+(defun neo-term--rgb-to-hex (rgb)
+  "Return RGB, a list of 0.0-1.0 components, as \"#rrggbb\"."
+  (apply #'format "#%02x%02x%02x"
+         (mapcar (lambda (component)
+                   (max 0 (min 255 (round (* 255.0 component)))))
+                 rgb)))
+
+(defun neo-term--hex-color (color)
+  "Return COLOR as \"#rrggbb\", or nil when it does not name a color."
+  (let ((rgb (ignore-errors (color-name-to-rgb color))))
+    (when (and (consp rgb) (numberp (car rgb)))
+      (neo-term--rgb-to-hex rgb))))
+
+(defun neo-term--face-attribute-color (face attribute)
+  "Return FACE's ATTRIBUTE as \"#rrggbb\", or nil when it is not a color."
+  (when (facep face)
+    (neo-term--hex-color (ignore-errors (face-attribute face attribute nil t)))))
+
+(defun neo-term--luma (hex)
+  "Relative brightness of HEX."
+  (pcase-let ((`(,red ,green ,blue) (color-name-to-rgb hex)))
+    (+ (* 0.2126 red) (* 0.7152 green) (* 0.0722 blue))))
+
+(defun neo-term--mix (from to weight)
+  "Return FROM blended toward TO by WEIGHT, as \"#rrggbb\"."
+  (neo-term--rgb-to-hex
+   (cl-mapcar (lambda (a b) (+ (* a (- 1.0 weight)) (* b weight)))
+              (color-name-to-rgb from) (color-name-to-rgb to))))
+
+(defun neo-term--fit-color (hex range bump)
+  "Desaturate HEX, move its lightness into RANGE, then add BUMP."
+  (pcase-let* ((`(,hue ,saturation ,lightness)
+                (apply #'color-rgb-to-hsl (color-name-to-rgb hex)))
+               (saturation (* neo-term--saturation-scale saturation))
+               (lightness (min (cdr range) (max (car range) lightness))))
+    (neo-term--rgb-to-hex
+     (apply #'color-hsl-to-rgb
+            (list hue saturation (min 1.0 (+ lightness bump)))))))
+
+(defun neo-term--ansi-face-palette ()
+  "Return the theme's `ansi-color-*' faces as 16 colors, or nil.
+Nil means at least one slot is undefined or unspecified — a partial mix of
+two palettes would be worse than one consistent palette."
+  (let ((colors (mapcar (lambda (face)
+                          (neo-term--face-attribute-color face :foreground))
+                        neo-term--ansi-faces)))
+    (and (cl-every #'identity colors) colors)))
+
+(defun neo-term--theme-fitted-palette ()
+  "The built-in palette desaturated and fitted to this frame's brightness.
+nil when the frame's own colors cannot be resolved (e.g. batch), so a
+caller can fall back to the untouched built-in palette."
+  (ignore-errors
+    (let ((bg (neo-term--face-attribute-color 'default :background))
+          (fg (neo-term--face-attribute-color 'default :foreground)))
+      (when (and bg fg)
+        (let* ((range (if (< (neo-term--luma bg) (neo-term--luma fg))
+                          neo-term--dark-lightness
+                        neo-term--light-lightness))
+               ;; Slot 0/7/8 are "surface" colors, not hues: take the theme's
+               ;; own dim foreground, text foreground and shadow so the
+               ;; terminal's black/white/bright-black agree with the frame.
+               (special `((0 . ,(or (neo-term--face-attribute-color
+                                     'line-number :foreground)
+                                    (neo-term--mix bg fg 0.45)))
+                          (7 . ,fg)
+                          (8 . ,(or (neo-term--face-attribute-color
+                                     'shadow :foreground)
+                                    (neo-term--mix bg fg 0.55))))))
+          (cl-loop for hex in neo-term--builtin-palette
+                   for index from 0
+                   collect (or (cdr (assq index special))
+                               (neo-term--fit-color
+                                hex range
+                                (if (>= index 8)
+                                    neo-term--bright-lightness-bump
+                                  0.0)))))))))
+
+(defun neo-term--palette ()
+  "Return the 16 colors neo-term should draw.
+Order of precedence: the user's `neo-term-palette', the theme's own
+`ansi-color-*' faces when this build defines them, the desaturated
+theme-fitted built-in palette, and finally the raw built-in palette."
+  (or neo-term-palette
+      (neo-term--ansi-face-palette)
+      (neo-term--theme-fitted-palette)
+      neo-term--builtin-palette))
+
+(defun neo-term--apply-palette (terminal-id)
+  "Give TERMINAL-ID its ANSI colors."
+  (condition-case err
+      (neomacs-terminal-set-palette terminal-id (neo-term--palette))
+    (error
+     (message "neo-term: could not set palette: %s" (error-message-string err)))))
 
 (defun neo-term--create (cols rows mode &optional shell)
   "Create a terminal.  MODE is 0=Window, 1=Inline, 2=Floating.
@@ -78,6 +221,7 @@ Returns terminal ID or nil on failure."
             (puthash id (list :id id :cols cols :rows rows :mode mode
                               :shell shell-path)
                      neo-term--terminals)
+            (neo-term--apply-palette id)
             id))
       (error
        (message "neo-term: failed to create terminal: %s" (error-message-string err))

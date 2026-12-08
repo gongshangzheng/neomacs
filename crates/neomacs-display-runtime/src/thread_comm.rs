@@ -792,6 +792,11 @@ pub enum TerminalCommand {
         id: crate::terminal::TerminalId,
         placement: crate::terminal::TerminalFloatPlacement,
     },
+    /// Replace the 16 ANSI colors (None restores the built-in palette)
+    TerminalSetPalette {
+        id: crate::terminal::TerminalId,
+        palette: Option<[[u8; 3]; 16]>,
+    },
 }
 
 /// UI overlay commands.

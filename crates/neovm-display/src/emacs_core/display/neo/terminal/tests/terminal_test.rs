@@ -21,6 +21,10 @@ enum TerminalHostEvent {
         id: TerminalId,
         placement: TerminalFloatPlacement,
     },
+    Palette {
+        id: TerminalId,
+        palette: Option<[[u8; 3]; 16]>,
+    },
     Destroy {
         id: TerminalId,
     },
@@ -84,6 +88,18 @@ impl DisplayHost for RecordingTerminalDisplayHost {
         Ok(())
     }
 
+    fn set_terminal_palette(
+        &self,
+        id: TerminalId,
+        palette: Option<[[u8; 3]; 16]>,
+    ) -> Result<(), String> {
+        self.events
+            .lock()
+            .expect("terminal host events")
+            .push(TerminalHostEvent::Palette { id, palette });
+        Ok(())
+    }
+
     fn terminal_text(&self, id: TerminalId) -> Result<Option<String>, String> {
         if id.get() == 41 {
             Ok(Some("ready\n$".to_owned()))
@@ -110,12 +126,19 @@ fn public_terminal_builtins_route_typed_requests_through_the_display_host() {
            neomacs-terminal-resize
            neomacs-terminal-destroy
            neomacs-terminal-set-float
+           neomacs-terminal-set-palette
            neomacs-terminal-get-text))
  (let ((id (neomacs-terminal-create 80 24 2 "/bin/sh")))
    (list id
          (neomacs-terminal-write id "echo ready\r")
          (neomacs-terminal-resize id 120 40)
          (neomacs-terminal-set-float id 10.5 20 0.85)
+         (neomacs-terminal-set-palette id
+           '("#000000" "#aa0000" "#00aa00" "#aa5500"
+             "#0000aa" "#aa00aa" "#00aaaa" "#aaaaaa"
+             "#555555" "#ff5555" "#55ff55" "#ffff55"
+             "#5555ff" "#ff55ff" "#55ffff" "#ffffff"))
+         (neomacs-terminal-set-palette id nil)
          (neomacs-terminal-get-text id)
          (neomacs-terminal-destroy id)
          (condition-case err
@@ -128,14 +151,15 @@ fn public_terminal_builtins_route_typed_requests_through_the_display_host() {
     let outer = list_to_vec(&result).expect("outer result list");
     assert_eq!(
         list_to_vec(&outer[0]).expect("fboundp result list"),
-        vec![Value::T; 6]
+        vec![Value::T; 7]
     );
     let values = list_to_vec(&outer[1]).expect("workflow result list");
     assert_eq!(values[0], Value::fixnum(41));
-    assert_eq!(&values[1..4], &[Value::T, Value::T, Value::T]);
-    assert_eq!(values[4].as_utf8_str(), Some("ready\n$"));
+    assert_eq!(&values[1..5], &[Value::T, Value::T, Value::T, Value::T]);
     assert_eq!(values[5], Value::T);
-    assert_eq!(values[6], Value::symbol("error"));
+    assert_eq!(values[6].as_utf8_str(), Some("ready\n$"));
+    assert_eq!(values[7], Value::T);
+    assert_eq!(values[8], Value::symbol("error"));
 
     assert_eq!(
         *host.events.lock().expect("terminal host events"),
@@ -162,6 +186,31 @@ fn public_terminal_builtins_route_typed_requests_through_the_display_host() {
             TerminalHostEvent::Float {
                 id: TerminalId::new(41).unwrap(),
                 placement: TerminalFloatPlacement::new(10.5, 20.0, 0.85).unwrap(),
+            },
+            TerminalHostEvent::Palette {
+                id: TerminalId::new(41).unwrap(),
+                palette: Some([
+                    [0x00, 0x00, 0x00],
+                    [0xaa, 0x00, 0x00],
+                    [0x00, 0xaa, 0x00],
+                    [0xaa, 0x55, 0x00],
+                    [0x00, 0x00, 0xaa],
+                    [0xaa, 0x00, 0xaa],
+                    [0x00, 0xaa, 0xaa],
+                    [0xaa, 0xaa, 0xaa],
+                    [0x55, 0x55, 0x55],
+                    [0xff, 0x55, 0x55],
+                    [0x55, 0xff, 0x55],
+                    [0xff, 0xff, 0x55],
+                    [0x55, 0x55, 0xff],
+                    [0xff, 0x55, 0xff],
+                    [0x55, 0xff, 0xff],
+                    [0xff, 0xff, 0xff],
+                ]),
+            },
+            TerminalHostEvent::Palette {
+                id: TerminalId::new(41).unwrap(),
+                palette: None,
             },
             TerminalHostEvent::Destroy {
                 id: TerminalId::new(41).unwrap(),
@@ -210,6 +259,11 @@ fn invalid_lisp_terminal_values_never_reach_the_display_host() {
         "(neomacs-terminal-resize 41 0 24)",
         "(neomacs-terminal-set-float 41 0 0 -0.1)",
         "(neomacs-terminal-set-float 41 0 0 1.1)",
+        "(neomacs-terminal-set-palette 41 \"#000000\")",
+        "(neomacs-terminal-set-palette 41 '((\"#000000\")))",
+        "(neomacs-terminal-set-palette 41 (make-list 15 \"#000000\"))",
+        "(neomacs-terminal-set-palette 41 (make-list 16 \"red\"))",
+        "(neomacs-terminal-set-palette 41 (make-list 16 \"#gg0000\"))",
     ] {
         let guarded = format!("(condition-case err {form} (error (car err)))");
         let result = eval.eval_str(&guarded).expect("condition-case result");

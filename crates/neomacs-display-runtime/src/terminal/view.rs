@@ -19,6 +19,7 @@ use rio_vt::performer::handler::Processor;
 
 use super::content::TerminalContent;
 use super::{TerminalDisplayTarget, TerminalGridSize, TerminalId};
+use crate::core::types::Color;
 
 /// Scrollback history limit, matching the previous emulator default.
 const SCROLLBACK_HISTORY: usize = 10_000;
@@ -128,6 +129,9 @@ pub(crate) struct TerminalView {
     pub float_x: f32,
     pub float_y: f32,
     pub float_opacity: f32,
+    /// The 16 ANSI colors this terminal draws.  Starts as xterm's defaults so
+    /// a terminal without a theme palette renders exactly as before.
+    pub palette: [Color; 16],
 }
 
 struct PtySession {
@@ -353,6 +357,7 @@ impl TerminalView {
             float_x: 0.0,
             float_y: 0.0,
             float_opacity: 1.0,
+            palette: *super::colors::DEFAULT_PALETTE,
         })
     }
 
@@ -382,11 +387,20 @@ impl TerminalView {
         self.dirty = true;
     }
 
+    /// Replace the 16 ANSI colors.  `None` restores the built-in palette.
+    pub fn set_palette(&mut self, palette: Option<[Color; 16]>) {
+        self.palette = palette.unwrap_or(*super::colors::DEFAULT_PALETTE);
+        // The next extraction re-expands every cell with the new colors.
+        self.dirty = true;
+    }
+
     /// Extract current content for rendering. Returns true if content changed.
     pub fn update_content(&mut self) -> bool {
         if self.event_proxy.take_wakeup() || self.dirty {
             let term = self.term.lock();
-            self.last_content = Some(TerminalContent::from_term(&*term));
+            let mut content = TerminalContent::from_term(&*term);
+            content.palette = self.palette;
+            self.last_content = Some(content);
             self.dirty = false;
             true
         } else {

@@ -886,11 +886,14 @@ impl RenderApp {
             let cy = origin_y + cell.row as f32 * cell_h;
 
             // Colors stay in the terminal's palette until here, where the
-            // frame's own foreground/background resolve the terminal-default
-            // slots.  A cell only paints a rectangle when its background
-            // differs from the (theme-derived) terminal default.
-            let cell_fg = crate::terminal::colors::ansi_to_color(&cell.fg, &theme_fg, &theme_bg);
-            let cell_bg = crate::terminal::colors::ansi_to_color(&cell.bg, &theme_fg, &theme_bg);
+            // terminal's own 16 ANSI colors (theme-derived by default) and the
+            // frame's foreground/background resolve every slot.  A cell only
+            // paints a rectangle when its background differs from the
+            // (theme-derived) terminal default.
+            let cell_fg =
+                crate::terminal::colors::resolve(&cell.fg, &content.palette, &theme_fg, &theme_bg);
+            let cell_bg =
+                crate::terminal::colors::resolve(&cell.bg, &content.palette, &theme_fg, &theme_bg);
 
             if cell_bg != theme_bg {
                 let mut bg = cell_bg;

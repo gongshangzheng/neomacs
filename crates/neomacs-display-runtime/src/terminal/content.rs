@@ -11,6 +11,8 @@
 //! extraction would freeze the terminal on a palette captured before the
 //! frame was even built.
 
+use super::colors;
+use crate::core::types::Color;
 use rio_vt::config::colors::{AnsiColor, NamedColor};
 use rio_vt::crosswords::pos::{Column, Line, Pos};
 use rio_vt::crosswords::square::{ContentTag, Square, Wide};
@@ -60,6 +62,8 @@ pub struct TerminalContent {
     pub rows: usize,
     /// Cursor info.
     pub cursor: RenderCursor,
+    /// The 16 ANSI colors this terminal draws palette indices with.
+    pub palette: [Color; 16],
 }
 
 /// Resolve a square's fg color, bg color, and style flags. Squares store a
@@ -172,6 +176,7 @@ impl TerminalContent {
             cols: num_cols,
             rows: num_lines,
             cursor,
+            palette: *colors::DEFAULT_PALETTE,
         }
     }
 }
