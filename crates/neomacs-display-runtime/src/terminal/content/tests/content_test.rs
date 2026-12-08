@@ -29,10 +29,13 @@ fn test_terminal_content_default() {
             row: 0,
             visible: true,
         },
+        palette: *crate::terminal::colors::DEFAULT_PALETTE,
     };
     assert_eq!(content.cols, 80);
     assert_eq!(content.rows, 24);
     assert!(content.cursor.visible);
+    // A content snapshot taken without a theme palette keeps xterm's colors.
+    assert_eq!(content.palette, *crate::terminal::colors::DEFAULT_PALETTE);
 }
 
 #[test]

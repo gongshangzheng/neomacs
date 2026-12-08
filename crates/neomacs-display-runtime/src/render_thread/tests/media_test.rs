@@ -98,6 +98,7 @@ fn terminal_face_for_flags_and_font(
             }],
             cols: 1,
             rows: 1,
+            palette: *crate::terminal::colors::DEFAULT_PALETTE,
             cursor: RenderCursor {
                 col: 0,
                 row: 0,
@@ -203,6 +204,7 @@ fn terminal_face_interning_keeps_distinct_opacity_faces_distinct() {
             row: 0,
             visible: false,
         },
+        palette: *crate::terminal::colors::DEFAULT_PALETTE,
     };
     let mut glyphs = Vec::new();
     let mut faces = FrameFaceMap::default();
@@ -249,4 +251,69 @@ fn terminal_face_interning_keeps_distinct_opacity_faces_distinct() {
     assert_ne!(face_ids[0], face_ids[1]);
     assert_eq!(faces[&face_ids[0]].foreground.a, 1.0);
     assert_eq!(faces[&face_ids[1]].foreground.a, 0.5);
+}
+
+#[cfg(feature = "neo-term")]
+#[test]
+fn terminal_cells_resolve_ansi_slots_through_the_content_palette() {
+    let themed = Color::new(0.25, 0.5, 0.75, 1.0);
+    let mut palette = *crate::terminal::colors::DEFAULT_PALETTE;
+    palette[1] = themed;
+    let cell = |col: usize, fg: AnsiColor| RenderCell {
+        col,
+        row: 0,
+        c: 'x',
+        composed: None,
+        width_cells: 1,
+        fg,
+        bg: AnsiColor::Named(NamedColor::Background),
+        flags: CellFlags::empty(),
+    };
+    let content = TerminalContent {
+        cells: vec![
+            cell(0, AnsiColor::Indexed(1)),
+            // SGR 31 names the same slot as SGR 38;5;1.
+            cell(1, AnsiColor::Named(NamedColor::Red)),
+            // 16 and up are xterm's fixed cube, never theme colors.
+            cell(2, AnsiColor::Indexed(196)),
+        ],
+        cols: 3,
+        rows: 1,
+        cursor: RenderCursor {
+            col: 0,
+            row: 0,
+            visible: false,
+        },
+        palette,
+    };
+    let mut glyphs = Vec::new();
+    let mut faces = FrameFaceMap::default();
+
+    RenderApp::expand_terminal_cells(
+        &content,
+        0.0,
+        0.0,
+        10.0,
+        20.0,
+        14.0,
+        18.0,
+        None,
+        Color::WHITE,
+        Color::BLACK,
+        TerminalPaintTarget::DETACHED_TEXT,
+        1.0,
+        &mut glyphs,
+        &mut faces,
+    );
+
+    let colors: Vec<Color> = glyphs
+        .iter()
+        .filter_map(FrameGlyph::face_id)
+        .filter(|face_id| face_id.get() >= TERMINAL_FACE_ID_BASE)
+        .map(|face_id| faces[&face_id].foreground)
+        .collect();
+    assert_eq!(colors.len(), 3);
+    assert_eq!(colors[0], themed, "palette index 1 was not themed");
+    assert_eq!(colors[1], themed, "SGR 31 must match SGR 38;5;1");
+    assert_eq!(colors[2], Color::from_u8(255, 0, 0, 255));
 }

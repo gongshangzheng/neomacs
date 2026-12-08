@@ -3856,6 +3856,19 @@ impl DisplayHost for PrimaryWindowDisplayHost {
     }
 
     #[cfg(feature = "neo-term")]
+    fn set_terminal_palette(
+        &self,
+        id: TerminalId,
+        palette: Option<[[u8; 3]; 16]>,
+    ) -> Result<(), String> {
+        self.terminal_state.require_active(id)?;
+        self.send_render_command(
+            RenderCommand::Terminal(TerminalCommand::TerminalSetPalette { id, palette }),
+            "failed to queue terminal palette",
+        )
+    }
+
+    #[cfg(feature = "neo-term")]
     fn terminal_text(&self, id: TerminalId) -> Result<Option<String>, String> {
         self.terminal_state.visible_text(id)
     }

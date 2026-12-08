@@ -87,6 +87,14 @@ impl RenderApp {
                     }
                 }
             }
+            TerminalCommand::TerminalSetPalette { id, palette } => {
+                if let Some(view) = self.terminal_manager.get_mut(id) {
+                    let palette = palette.map(|palette| {
+                        palette.map(|[r, g, b]| crate::core::types::Color::from_u8(r, g, b, 255))
+                    });
+                    view.set_palette(palette);
+                }
+            }
             TerminalCommand::TerminalSetFloat { id, placement } => {
                 if let Some(view) = self.terminal_manager.get_mut(id) {
                     let next = (placement.x(), placement.y(), placement.opacity());

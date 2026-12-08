@@ -33,6 +33,7 @@ enum TerminalOperation {
     Resize,
     Destroy,
     SetFloat,
+    SetPalette,
     GetText,
 }
 
@@ -44,6 +45,7 @@ impl Display for TerminalOperation {
             Self::Resize => "neomacs-terminal-resize",
             Self::Destroy => "neomacs-terminal-destroy",
             Self::SetFloat => "neomacs-terminal-set-float",
+            Self::SetPalette => "neomacs-terminal-set-palette",
             Self::GetText => "neomacs-terminal-get-text",
         })
     }
@@ -200,6 +202,52 @@ fn set_float(eval: &mut Context, args: Vec<Value>) -> EvalResult {
         .ok_or_else(|| terminal_error(format!("{OPERATION}: OPACITY must be in 0.0..=1.0")))?;
     display_host(eval, OPERATION)?
         .set_floating_terminal(id, placement)
+        .map_err(terminal_error)?;
+    Ok(Value::T)
+}
+
+/// Parse one `#rrggbb` palette entry.
+fn hex_rgb(text: &str) -> Option<[u8; 3]> {
+    let digits = text.strip_prefix('#').filter(|digits| digits.len() == 6)?;
+    let channel = |range: std::ops::Range<usize>| {
+        u8::from_str_radix(digits.get(range)?, 16).ok()
+    };
+    Some([channel(0..2)?, channel(2..4)?, channel(4..6)?])
+}
+
+/// `(neomacs-terminal-set-palette TERMINAL-ID COLORS)`.
+///
+/// COLORS is 16 `"#rrggbb"` strings in ANSI order (black, red, ... bright
+/// white); nil restores the terminal's built-in palette.
+fn set_palette(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+    const OPERATION: TerminalOperation = TerminalOperation::SetPalette;
+    let id = terminal_id(args[0], OPERATION)?;
+    let palette = match args[1] {
+        value if value.is_nil() => None,
+        value => {
+            let colors =
+                neovm_value::value::list_to_vec(&value).ok_or_else(|| wrong_type("listp", value))?;
+            if colors.len() != 16 {
+                return Err(terminal_error(format!(
+                    "{OPERATION}: COLORS must hold exactly 16 colors"
+                )));
+            }
+            let mut palette = [[0u8; 3]; 16];
+            for (slot, value) in palette.iter_mut().zip(colors) {
+                let text = value
+                    .as_lisp_string()
+                    .ok_or_else(|| wrong_type("stringp", value))?
+                    .as_utf8_str()
+                    .ok_or_else(|| terminal_error(format!("{OPERATION}: colors must be UTF-8")))?;
+                *slot = hex_rgb(text).ok_or_else(|| {
+                    terminal_error(format!("{OPERATION}: {text:?} is not a \"#rrggbb\" color"))
+                })?;
+            }
+            Some(palette)
+        }
+    };
+    display_host(eval, OPERATION)?
+        .set_terminal_palette(id, palette)
         .map_err(terminal_error)?;
     Ok(Value::T)
 }
