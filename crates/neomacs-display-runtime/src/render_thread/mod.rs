@@ -46,6 +46,7 @@ mod scroll_input;
 mod startup;
 mod state;
 mod surface_readback;
+mod terminal_boxdraw;
 mod terminal_commands;
 #[cfg(feature = "neo-term")]
 mod terminal_expansion;

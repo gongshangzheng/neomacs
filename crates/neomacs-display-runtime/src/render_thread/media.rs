@@ -920,9 +920,21 @@ impl RenderApp {
             if cell.c != ' ' && cell.c != '\0' {
                 let mut fg = cell_fg;
                 fg.a *= opacity;
+                let width = cell_w * f32::from(cell.width_cells);
+
+                // Tiling characters are drawn as geometry. A font's ink box is
+                // smaller than a terminal cell, so its box-drawing glyphs leave a
+                // seam at every cell joint, and a fallback font can answer `┼`
+                // with a text plus sign. The synthesis keeps them font-independent.
+                if let Some(segments) = super::terminal_boxdraw::segments(cell.c)
+                    && cell.composed.is_none()
+                {
+                    push_synthesized_cells(out, paint, segments, (cx, cy), (width, cell_h), fg);
+                    continue;
+                }
+
                 let style = TerminalCellStyle::from_flags(cell.flags);
                 let face_id = intern_terminal_cell_face(faces, fg, style, font_size, default_font);
-                let width = cell_w * f32::from(cell.width_cells);
                 out.push(FrameGlyph::Char {
                     window_id: paint.window_id,
                     row_role: paint.row_role,
@@ -978,38 +990,57 @@ impl RenderApp {
                 box_vertical_edges: Default::default(),
             });
 
-            let covered = content.cells.iter().find(|cell| {
-                cell.col == content.cursor.col && cell.row == content.cursor.row
-            });
+            let covered = content
+                .cells
+                .iter()
+                .find(|cell| cell.col == content.cursor.col && cell.row == content.cursor.row);
             if let Some(cell) = covered {
                 if cell.c != ' ' && cell.c != '\0' {
-                    let style = TerminalCellStyle::from_flags(cell.flags);
-                    let face_id =
-                        intern_terminal_cell_face(faces, theme_bg, style, font_size, default_font);
                     let width = cell_w * f32::from(cell.width_cells);
-                    out.push(FrameGlyph::Char {
-                        window_id: paint.window_id,
-                        row_role: paint.row_role,
-                        clip_rect: paint.clip_rect,
-                        slot_id: DisplaySlotId::from_pixels(
-                            paint.window_id,
-                            Px(cx),
-                            Px(cy),
-                            Px(width),
-                            Px(cell_h),
-                        ),
-                        bidi_level: 0,
-                        char: cell.c,
-                        composed: cell.composed.clone(),
-                        x: cx,
-                        y: cy,
-                        baseline: cy + ascent,
-                        width,
-                        height: cell_h,
-                        ascent,
-                        face_id,
-                        box_vertical_edges: Default::default(),
-                    });
+                    if let Some(segments) = super::terminal_boxdraw::segments(cell.c)
+                        && cell.composed.is_none()
+                    {
+                        push_synthesized_cells(
+                            out,
+                            paint,
+                            segments,
+                            (cx, cy),
+                            (width, cell_h),
+                            theme_bg,
+                        );
+                    } else {
+                        let style = TerminalCellStyle::from_flags(cell.flags);
+                        let face_id = intern_terminal_cell_face(
+                            faces,
+                            theme_bg,
+                            style,
+                            font_size,
+                            default_font,
+                        );
+                        out.push(FrameGlyph::Char {
+                            window_id: paint.window_id,
+                            row_role: paint.row_role,
+                            clip_rect: paint.clip_rect,
+                            slot_id: DisplaySlotId::from_pixels(
+                                paint.window_id,
+                                Px(cx),
+                                Px(cy),
+                                Px(width),
+                                Px(cell_h),
+                            ),
+                            bidi_level: 0,
+                            char: cell.c,
+                            composed: cell.composed.clone(),
+                            x: cx,
+                            y: cy,
+                            baseline: cy + ascent,
+                            width,
+                            height: cell_h,
+                            ascent,
+                            face_id,
+                            box_vertical_edges: Default::default(),
+                        });
+                    }
                 }
             }
         }
@@ -1111,10 +1142,54 @@ fn terminal_theme_colors(frame: &FrameGlyphBuffer) -> (Color, Color) {
         Some(face) => face.foreground,
         None => {
             let luma = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b;
-            if luma > 0.5 { Color::BLACK } else { Color::WHITE }
+            if luma > 0.5 {
+                Color::BLACK
+            } else {
+                Color::WHITE
+            }
         }
     };
     (fg, bg)
+}
+
+/// Push one synthesized rect per [`Segment`] of a tiling character.
+///
+/// Geometry is cell-relative, so a segment lands where the font's own ink would
+/// have landed but always inside the cell: that is what makes `──` continuous
+/// and `│` reach the row above and below.
+#[cfg(feature = "neo-term")]
+fn push_synthesized_cells(
+    out: &mut Vec<FrameGlyph>,
+    paint: TerminalPaintTarget,
+    segments: &[super::terminal_boxdraw::Segment],
+    origin: (f32, f32),
+    size: (f32, f32),
+    color: Color,
+) {
+    let (cx, cy) = origin;
+    let (width, height) = size;
+    for segment in segments {
+        let x = cx + segment.x * width;
+        let y = cy + segment.y * height;
+        let w = segment.w * width;
+        let h = segment.h * height;
+        let mut bg = color;
+        bg.a *= segment.alpha;
+        out.push(FrameGlyph::Stretch {
+            window_id: paint.window_id,
+            row_role: paint.row_role,
+            clip_rect: paint.clip_rect,
+            slot_id: DisplaySlotId::from_pixels(paint.window_id, Px(x), Px(y), Px(w), Px(h)),
+            bidi_level: 0,
+            x,
+            y,
+            width: w,
+            height: h,
+            bg,
+            face_id: FaceId::new(0),
+            box_vertical_edges: Default::default(),
+        });
+    }
 }
 
 /// Terminal cell geometry: pitch, row height, and baseline.
