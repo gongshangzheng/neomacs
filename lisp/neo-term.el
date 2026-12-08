@@ -54,7 +54,7 @@ colors are desaturated and re-lit to match the frame (see
 `neo-term--theme-fitted-palette'), which is what keeps a terminal from
 shouting pure red and magenta inside a muted theme."
   :type '(choice (const :tag "Follow theme" nil)
-                 (repeat :tag "Palette" string))
+                 (repeat :tag "Palette" string)))
 (defcustom neo-term-symbol-font nil
   "Font family used for symbol (Private Use Area) cells.
 These are the code points icon fonts such as Nerd Fonts put glyphs in.
@@ -155,6 +155,20 @@ for an undefined face.  Always probe with `facep' first.")
    (cl-mapcar (lambda (a b) (+ (* a (- 1.0 weight)) (* b weight)))
               (color-name-to-rgb from) (color-name-to-rgb to))))
 
+(defun neo-term--distinct-palette (colors toward)
+  "Return COLORS with duplicates nudged toward TOWARD, in palette order.
+Themes are free to make `line-number' and `shadow' the same color (neomacs
+does), which would leave ANSI black and bright black indistinguishable."
+  (let ((seen nil) (result nil))
+    (dolist (color colors)
+      (let ((candidate color) (steps 1))
+        (while (and (member candidate seen) (< steps 17))
+          (setq candidate (neo-term--mix color toward (min 1.0 (* 0.08 steps))))
+          (cl-incf steps))
+        (push candidate seen)
+        (push candidate result)))
+    (nreverse result)))
+
 (defun neo-term--fit-color (hex range bump)
   "Desaturate HEX, move its lightness into RANGE, then add BUMP."
   (pcase-let* ((`(,hue ,saturation ,lightness)
@@ -195,14 +209,16 @@ caller can fall back to the untouched built-in palette."
                           (8 . ,(or (neo-term--face-attribute-color
                                      'shadow :foreground)
                                     (neo-term--mix bg fg 0.55))))))
-          (cl-loop for hex in neo-term--builtin-palette
-                   for index from 0
-                   collect (or (cdr (assq index special))
-                               (neo-term--fit-color
-                                hex range
-                                (if (>= index 8)
-                                    neo-term--bright-lightness-bump
-                                  0.0)))))))))
+          (neo-term--distinct-palette
+           (cl-loop for hex in neo-term--builtin-palette
+                    for index from 0
+                    collect (or (cdr (assq index special))
+                                (neo-term--fit-color
+                                 hex range
+                                 (if (>= index 8)
+                                     neo-term--bright-lightness-bump
+                                   0.0))))
+           fg))))))
 
 (defun neo-term--palette ()
   "Return the 16 colors neo-term should draw.
