@@ -1,0 +1,70 @@
+# The GNU Emacs reference this project's parity numbers are measured against.
+#
+# WHY THIS FILE EXISTS (ledger 214).  Every parity number this project
+# publishes -- the oracle's expectations, ledger 195's motion sweep, ledger
+# 205's below-content audit, the TUI suite -- is a comparison against ONE GNU
+# Emacs build.  Until this file existed each harness only checked that *an*
+# emacs could be RUN (ledger 210 and 211 made that check honest), and none of
+# them checked *which* one.  A reference that VANISHED was caught; a reference
+# that CHANGED would have been scored in silence.
+#
+# WHAT IDENTIFIES THE BUILD.  The parity reference is a RELEASE, not a
+# byte-exact artifact: the tag emacs-31.1, which the running editor reports as
+# `emacs-version'.  That is the only identity an installed GNU can prove.  It
+# embeds no repository revision -- `emacs-repository-version' is computed by
+# running git in `source-directory' (lisp/version.el), and `make install'
+# creates no source tree to ask.  GNU's own `fingerprint' (lib/fingerprint.h;
+# lib-src/make-fingerprint.c hashes the temacs executable into the dump header,
+# src/pdumper.c:116 and 361-367) identifies a binary-and-dump PAIR, which
+# src/pdumper.c:5687 enforces when the editor runs -- but it is a BUILD
+# identity, so a rebuild on another toolchain differs while the source is
+# unchanged.
+#
+# The fingerprint and SHA-256 fields below are PROVENANCE, recorded by
+# `pin-reference' and `observe()': they name the build the numbers were first
+# measured against, and they move only through a re-baselining.  Attestation
+# gates on the release version; see crates/neomacs-parity-reference/src/lib.rs.
+#
+# RE-BASELINING.  A rebuild of the GNU mirror is its own change with its own
+# re-baselining, never a side effect of a session.  To re-pin, run
+#
+#     cargo run -p xtask -- pin-reference --emacs PATH --reason "..."
+#
+# which rewrites the keys below and appends to the log in this comment block.
+# Editing the keys by hand defeats the log; the command exists so that the
+# record cannot be forgotten.
+#
+# RE-BASELINING LOG
+#   2026-10-28  GNU Emacs 31.1 built 2026-10-28T08:19:25-04:00 from mirror commit a360712c9d2.
+#               Recipe change: GSettings on and Tree-sitter 0.26.11 bundled
+#               in the oracle prefix. Rebuilt from mirror a360712c9d2; the
+#               whole oracle package re-verified, no expectation re-recorded
+#               (the one GNU-side mismatch under load was a timing flake,
+#               18/18 on re-run).
+#   2026-09-16  GNU Emacs 31.1 built 2026-09-13T03:18:28-04:00 from mirror commit a360712c9d2.
+#               User requested the existing GNU Emacs 31.1 build from
+#               2026-09-13 for full-suite validation; preserve all test
+#               expectations
+#   2026-09-08  GNU Emacs 31.1 built 2026-09-08T02:25:14-04:00 from mirror commit a360712c9d2.
+#               Issue #271: use GNU Emacs 31.1 rebuilt without native
+#               compilation; supersede the interrupted baseline and preserve
+#               expectations until GNU-only refresh
+#   2026-09-08  GNU Emacs 31.1 built 2026-09-08T01:46:47-04:00 from mirror commit a360712c9d2.
+#               Issue #271: deliberately adopt the rebuilt GNU Emacs 31.1
+#               oracle; preserve existing expectations for the compatibility
+#               baseline
+#   2026-08-29  ledger 214  initial pin.  GNU Emacs 31.0.90 built 2026-06-10
+#               from emacs-mirror commit 0ee48ac4df2 with a clean tree.  This
+#               is the build every published parity number in ledgers 195
+#               through 213 was measured against; it is recorded here rather
+#               than chosen here.
+
+schema = "1"
+emacs_version = "31.1"
+mirror_commit = "a360712c9d272d950d8d8255ef74570f7e90b7d9"
+build_time = "2026-10-28T08:19:25-04:00"
+fingerprint = "90c7a67cf0d95b746f00e16b779e48e4b21567334a9a9c1ecb205701a51b1c02"
+executable_sha256 = "ebe445d3db56d694527431b0ded2f7b8528cfe931f8f6839a9e53c247a5a1af3"
+executable_size = "26383728"
+pdmp_sha256 = "0bb8856cb09ea260a4344e36314eb046405b9123a5eaacdc963d5e687fb6c0b1"
+pdmp_size = "13618192"

@@ -1,0 +1,133 @@
+name: Native display contract
+
+# Disabled for automatic CI: the Linux native_display tests already run from
+# the workspace test archive in the neomacs-gui-tests job. Uncomment the
+# pull_request block to restore the per-PR cross-platform contract run; the
+# manual workflow_dispatch entry remains for explicit macOS/Windows checks.
+on:
+  # pull_request:
+  #   paths:
+  #     - Cargo.toml
+  #     - Cargo.lock
+  #     - crates/neomacs-display-runtime/src/render_thread/scroll_input.rs
+  #     - crates/neomacs-display-runtime/src/render_thread/tests/scroll_input_test.rs
+  #     - crates/neomacs-display-runtime/src/window_identity.rs
+  #     - crates/neomacs-gui-tests/tests/native_display.rs
+  #     - crates/neomacs-gui-tests/tests/native_display/frame_focus_windows.rs
+  #     - crates/neomacs-gui-tests/fixtures/native-frame-focus.el
+  #     - crates/neovm-core/src/keyboard/tests/frame_focus_input_test.rs
+  #     - crates/neovm-core/src/emacs_core/display/frame/**
+  #     - crates/neovm-core/src/emacs_core/display/window_cmds/mod.rs
+  #     - crates/neovm-core/src/keyboard.rs
+  #     - crates/neovm-core/src/window/mod.rs
+  #     - crates/neomacs-display-runtime/src/render_thread/window_events.rs
+  #     - crates/neomacs-display-runtime/src/render_thread/frame_windows.rs
+  #     - crates/neomacs/src/input_bridge.rs
+  #     - crates/neomacs-gui-tests/fixtures/native-scroll-contract.el
+  #     - crates/neomacs-perf/fixtures/scrolling-content.el
+  #     - .github/workflows/native-display-contract.yml
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Native platform to validate
+        type: choice
+        default: all
+        options:
+          - all
+          - linux
+          - macos
+          - windows
+
+permissions:
+  contents: read
+
+jobs:
+  display:
+    strategy:
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ fromJSON(
+            inputs.platform == 'linux' && '[{"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu"}]' ||
+            inputs.platform == 'macos' && '[{"runner":"macos-latest","target":"aarch64-apple-darwin"}]' ||
+            inputs.platform == 'windows' && '[{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"}]' ||
+            '[{"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu"},{"runner":"macos-latest","target":"aarch64-apple-darwin"},{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"}]'
+          ) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure fast APT mirror
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/configure-apt-mirror
+      - name: Install Linux build and headless display dependencies
+        if: runner.os == 'Linux'
+        run: scripts/ci/setup-linux.sh ecosystem
+      - name: Install macOS or Windows build dependencies
+        if: runner.os != 'Linux'
+        uses: ./.github/actions/install-build-deps
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: native-display-${{ matrix.target }}
+          target: ${{ matrix.target }}
+          install-nextest: 'true'
+      - name: Compile the native Windows focus driver before building the runtime
+        if: runner.os == 'Windows'
+        run: cargo nextest list --locked -p neomacs-gui-tests --test native_display -E 'test(native_windows_focus)'
+      - name: Native resource adapters
+        # Registry/defaults contracts have no Linux tests; nextest rejects an empty run.
+        if: runner.os != 'Linux'
+        run: cargo nextest run --locked -p neomacs-display-runtime --test gui_resources_test
+      - name: Fractional input and gesture isolation
+        run: cargo nextest run --locked -p neomacs-display-runtime --lib -E 'test(scroll_input)'
+      - name: Build matching executable and runtime image
+        run: cargo xtask fresh-build --profile release-fast
+      - name: macOS application Quit and confirmation policy
+        if: runner.os == 'macOS'
+        # Pure policy, transport and evaluator tests need no synthesized
+        # desktop input or Automation permission on the hosted runner.
+        run: |
+          cargo check --locked -p neomacs-display-runtime -p neomacs --all-targets
+          cargo nextest run --locked -p neomacs-display-runtime --lib -E 'test(application_quit::tests::)|test(application_quit_transport_preserves_frame_and_non_lossy_identity)|test(native_quit_confirmation_accepts_only_the_first_button)|test(native_quit_confirmation_reply_matches_gnu)'
+          cargo nextest run --locked -p neomacs --bin neomacs -E 'test(application_quit_preserves_native_nonkey_provenance_and_source_frame)|test(physical_super_q_remains_distinct_from_application_quit)|test(neo_preload_ns_power_off_is_non_key_and_independent_of_super_q)'
+          cargo nextest run --locked -p neovm-eval --lib -E 'test(root_owner_ns_confirm_quit_bindings_publish_and_restore_host_projection)|test(native_nonkey_keeps_its_frame_alive_without_requesting_control_g)|test(every_transport_variant_has_locked_down_semantics)'
+          cargo nextest run --locked -p neovm-core --lib -E 'test(native_nonkey_)|test(ns_confirm_quit_)|test(runtime_projection_mask_matches_the_comparison_chain)'
+      - name: Public Lisp resource, geometry and frame focus contracts
+        # Startup contexts need the generated Unicode tables and load definitions.
+        run: cargo nextest run --locked -p neovm-core --lib -E 'test(resources_test)|test(frame_resize_test)|test(frame_focus_input_tests)|test(cycling_test)'
+      - name: Set resource font on ephemeral macOS runner
+        if: runner.os == 'macOS'
+        # Menlo 16 produces a 723px window, which AppKit constrains to 674px
+        # on the hosted 1024x768 screen. Keep a non-default size that fits.
+        run: defaults write -g Font -string 'Menlo-13'
+      - name: Set resource font on ephemeral Windows runner
+        if: runner.os == 'Windows'
+        run: reg add 'HKCU\SOFTWARE\GNU\Emacs' /v Emacs.Font /t REG_SZ /d 'Consolas-16' /f
+      - name: Native GUI startup, font, resize and rich scrolling
+        if: runner.os != 'Windows'
+        # Preferences are changed only on this ephemeral hosted runner. The
+        # ordinary -Q smoke test remains a control for native-resource inhibition.
+        env:
+          NEOMACS_GUI_RESOURCE_FAMILY: Menlo
+          NEOMACS_GUI_RESOURCE_FONT: Menlo-13
+        run: cargo nextest run --locked -p neomacs-gui-tests --test native_display --test-threads num-cpus --no-fail-fast
+      - name: Native GUI startup, font, resize, rich scrolling and Windows focus
+        if: runner.os == 'Windows'
+        # Keep --test-threads 1 on Windows: frame_focus_windows.rs drives real
+        # desktop foreground focus via SetForegroundWindow/SendInput.
+        env:
+          NEOMACS_GUI_RESOURCE_FAMILY: Consolas
+          NEOMACS_GUI_RESOURCE_FONT: Consolas-16
+        run: cargo nextest run --locked -p neomacs-gui-tests --test native_display --test-threads 1 --no-fail-fast
+      - name: Upload native evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-display-${{ matrix.target }}
+          path: |
+            target/neomacs-gui-tests/native-display-*/
+            tmp/neomacs-gui-tests/native-display-*/
+          if-no-files-found: warn

@@ -1,0 +1,22 @@
+[package]
+name = "neomacs-melpa-test-support"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+
+[dependencies]
+command-group.workspace = true
+fs4.workspace = true
+neomacs-infra.workspace = true
+neomacs-parity-reference.workspace = true
+neomacs-test-oracle.workspace = true
+neomacs-test-env.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+wait-timeout.workspace = true
+
+[target.'cfg(unix)'.dependencies]

@@ -1,0 +1,249 @@
+//! Combo: cl-flet + marker + overlay + textprop + buflocal + narrow + undo.
+//! Tests local function bindings with buffer state.
+
+use crate::common::assert_oracle_parity;
+use crate::common::return_if_neovm_enable_oracle_proptest_not_set;
+
+#[test]
+fn combo_cl_flet_marker_overlay_textprop_buflocal_narrow_undo() {
+    return_if_neovm_enable_oracle_proptest_not_set!();
+
+    let expect = expect_test::expect![[r#""ERR (void-function cl-flet)""#]];
+    crate::common::assert_oracle_parity_expect(
+        r#"(progn
+  (let ((buf (generate-new-buffer "flb")))
+    (with-current-buffer buf
+      (insert "AAAA-BBBB-CCCC-DDDD")
+      (put-text-property 1 5 'z 'a)
+      (put-text-property 6 10 'z 'b)
+      (put-text-property 11 15 'z 'c)
+      (put-text-property 16 20 'z 'd)
+      (setq-local my-var 'base)
+      (let* ((ov (make-overlay 6 15))
+             (_ (overlay-put ov 'face 'bold))
+             (m (make-marker))
+             (_ (set-marker m 8)))
+        (narrow-to-region 6 15)
+        (undo-boundary)
+        (cl-flet ((my-ins (pos str) (goto-char pos) (insert str)))
+          (put-text-property (point-min) (point-max) 'z 'changed)
+          (setf (char-after (point-min)) ?Z)
+          (setf (marker-position m) 11)
+          (my-ins (point-min) (format "%s-" my-var)))
+        (undo-boundary)
+        (let ((v my-var)
+              (mp (marker-position m))
+              (os (overlay-start ov))
+              (oe (overlay-end ov))
+              (k (get-text-property (point-min) 'z))
+              (bs (buffer-substring (point-min) (point-max))))
+          (primitive-undo 1 buffer-undo-list)
+          (widen)
+          (list v mp os oe k bs
+                my-var
+                (marker-position m)
+                (buffer-string)))))
+    (kill-buffer buf)))"#,
+        expect,
+    );
+}
+
+#[test]
+fn combo_cl_flet_clone_overlay_undo() {
+    return_if_neovm_enable_oracle_proptest_not_set!();
+
+    let expect = expect_test::expect![[r#""ERR (void-function cl-flet)""#]];
+    crate::common::assert_oracle_parity_expect(
+        r#"(progn
+  (let ((buf (generate-new-buffer "flc")))
+    (with-current-buffer buf
+      (insert "AAAA-BBBB-CCCC-DDDD")
+      (put-text-property 1 5 'z 'a)
+      (put-text-property 6 10 'z 'b)
+      (put-text-property 11 15 'z 'c)
+      (put-text-property 16 20 'z 'd)
+      (setq-local my-var 'base)
+      (let* ((ov (make-overlay 6 15))
+             (_ (overlay-put ov 'face 'highlight))
+             (m (make-marker))
+             (_ (set-marker m 8))
+             (clone (clone-buffer "flc-clone")))
+        (with-current-buffer clone
+          (setq-local my-var 'cloned)
+          (narrow-to-region 6 15)
+          (undo-boundary)
+          (cl-flet ((my-ins (pos str) (goto-char pos) (insert str)))
+            (put-text-property (point-min) (point-max) 'z 'changed)
+            (setf (char-after (point-min)) ?Z)
+            (setf (marker-position m) 11)
+            (my-ins (point-min) (format "%s-" my-var)))
+          (undo-boundary)
+          (let ((v my-var)
+                (mp (marker-position m))
+                (os (overlay-start ov))
+                (oe (overlay-end ov))
+                (k (get-text-property (point-min) 'z))
+                (bs (buffer-substring (point-min) (point-max))))
+            (primitive-undo 1 buffer-undo-list)
+            (widen)
+            (list v mp os oe k bs
+                  my-var
+                  (marker-position m)
+                  (buffer-string)))))
+      (kill-buffer clone)
+      (kill-buffer buf))))"#,
+        expect,
+    );
+}
+
+#[test]
+fn combo_cl_flet_multi_buffer_undo() {
+    return_if_neovm_enable_oracle_proptest_not_set!();
+
+    let expect = expect_test::expect![[r#""ERR (void-function cl-flet)""#]];
+    crate::common::assert_oracle_parity_expect(
+        r#"(progn
+  (let ((b1 (generate-new-buffer "fl1"))
+        (b2 (generate-new-buffer "fl2")))
+    (with-current-buffer b1
+      (insert "AAAA-BBBB-CCCC")
+      (put-text-property 1 5 'z 'a)
+      (put-text-property 6 10 'z 'b)
+      (put-text-property 11 15 'z 'c)
+      (setq-local my-var 'b1-base))
+    (with-current-buffer b2
+      (insert "DDDD-EEEE-FFFF")
+      (put-text-property 1 5 'z 'd)
+      (put-text-property 6 10 'z 'e)
+      (put-text-property 11 15 'z 'f)
+      (setq-local my-var 'b2-base))
+    (let* ((ov1 (with-current-buffer b1
+                  (let ((ov (make-overlay 6 10)))
+                    (overlay-put ov 'face 'bold) ov)))
+           (ov2 (with-current-buffer b2
+                  (let ((ov (make-overlay 6 10)))
+                    (overlay-put ov 'face 'italic) ov)))
+           (m1 (with-current-buffer b1
+                 (let ((m (make-marker))) (set-marker m 8) m)))
+           (m2 (with-current-buffer b2
+                 (let ((m (make-marker))) (set-marker m 8) m))))
+      (with-current-buffer b1
+        (undo-boundary)
+        (cl-flet ((my-ins (pos str) (goto-char pos) (insert str)))
+          (my-ins 6 (format "%s-" my-var)))
+        (undo-boundary))
+      (with-current-buffer b2
+        (undo-boundary)
+        (cl-flet ((my-ins (pos str) (goto-char pos) (insert str)))
+          (my-ins 6 (format "%s-" my-var)))
+        (undo-boundary))
+      (let ((mp1 (marker-position m1))
+            (mp2 (marker-position m2))
+            (os1 (overlay-start ov1))
+            (oe1 (overlay-end ov1))
+            (os2 (overlay-start ov2))
+            (oe2 (overlay-end ov2))
+            (s1 (with-current-buffer b1 (buffer-string)))
+            (s2 (with-current-buffer b2 (buffer-string))))
+        (with-current-buffer b1
+          (primitive-undo 1 buffer-undo-list))
+        (with-current-buffer b2
+          (primitive-undo 1 buffer-undo-list))
+        (list mp1 mp2 os1 oe1 os2 oe2 s1 s2
+              (marker-position m1)
+              (marker-position m2)
+              (with-current-buffer b1 (buffer-string))
+              (with-current-buffer b2 (buffer-string)))))
+    (kill-buffer b1)
+    (kill-buffer b2)))"#,
+        expect,
+    );
+}
+
+#[test]
+fn combo_cl_flet_setf_replace_undo() {
+    return_if_neovm_enable_oracle_proptest_not_set!();
+
+    let expect = expect_test::expect![[r#""ERR (void-function cl-flet)""#]];
+    crate::common::assert_oracle_parity_expect(
+        r#"(progn
+  (let ((buf (generate-new-buffer "fsr")))
+    (with-current-buffer buf
+      (insert "AAAA-BBBB-CCCC-DDDD")
+      (put-text-property 1 5 'z 'a)
+      (put-text-property 6 10 'z 'b)
+      (put-text-property 11 15 'z 'c)
+      (put-text-property 16 20 'z 'd)
+      (setq-local my-var 'base)
+      (let* ((ov (make-overlay 6 15))
+             (_ (overlay-put ov 'face 'region))
+             (m (make-marker))
+             (_ (set-marker m 8)))
+        (undo-boundary)
+        (cl-flet ((my-replace (old new)
+                   (goto-char (point-min))
+                   (re-search-forward old)
+                   (replace-match new)))
+          (setf (char-after 6) ?Z)
+          (setf (marker-position m) 11)
+          (my-replace "BBBB" (format "%s-XX" my-var)))
+        (undo-boundary)
+        (let ((v my-var)
+              (mp (marker-position m))
+              (os (overlay-start ov))
+              (oe (overlay-end ov))
+              (s (buffer-string)))
+          (primitive-undo 1 buffer-undo-list)
+          (list v mp os oe s
+                my-var
+                (marker-position m)
+                (buffer-string)))))
+    (kill-buffer buf)))"#,
+        expect,
+    );
+}
+
+#[test]
+fn combo_cl_flet_multi_overlay_undo() {
+    return_if_neovm_enable_oracle_proptest_not_set!();
+
+    let expect = expect_test::expect![[r#""ERR (void-function cl-flet)""#]];
+    crate::common::assert_oracle_parity_expect(
+        r#"(progn
+  (let ((buf (generate-new-buffer "fmo")))
+    (with-current-buffer buf
+      (insert "AAAA-BBBB-CCCC-DDDD-EEEE")
+      (put-text-property 1 5 'z 'a)
+      (put-text-property 6 10 'z 'b)
+      (put-text-property 11 15 'z 'c)
+      (put-text-property 16 20 'z 'd)
+      (put-text-property 21 25 'z 'e)
+      (setq-local my-var 'base)
+      (let* ((ov1 (make-overlay 1 10))
+             (ov2 (make-overlay 11 20))
+             (_ (overlay-put ov1 'priority 1))
+             (_ (overlay-put ov2 'priority 2))
+             (m (make-marker))
+             (_ (set-marker m 8)))
+        (undo-boundary)
+        (cl-flet ((my-ins (pos str) (goto-char pos) (insert str)))
+          (setf (char-after 6) ?Z)
+          (setf (marker-position m) 11)
+          (my-ins 6 (format "%s-" my-var)))
+        (undo-boundary)
+        (let ((v my-var)
+              (mp (marker-position m))
+              (os1 (overlay-start ov1))
+              (oe1 (overlay-end ov1))
+              (os2 (overlay-start ov2))
+              (oe2 (overlay-end ov2))
+              (s (buffer-string)))
+          (primitive-undo 1 buffer-undo-list)
+          (list v mp os1 oe1 os2 oe2 s
+                my-var
+                (marker-position m)
+                (buffer-string)))))
+    (kill-buffer buf)))"#,
+        expect,
+    );
+}

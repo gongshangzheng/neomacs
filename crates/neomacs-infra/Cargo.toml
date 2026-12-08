@@ -1,0 +1,30 @@
+[package]
+name = "neomacs-infra"
+default-run = "infra"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+# Shared editor-configuration fixtures for the neomacs test suites.
+#
+# A `ConfigEnvironment` is a fully-bootstrapped editor configuration — a Doom
+# Emacs checkout with its packages built, later a Spacemacs tree or any other
+# famous configuration — that GNU Emacs itself materializes once into a
+# shared cache.  Test sessions then mount it READ-ONLY: the tree through
+# `--init-directory`, the bootstrap HOME through `HOME`, with every writable
+# location redirected into a per-session directory.  After materialization
+# the fixture is sealed (chmod a-w), so an unanticipated write fails loudly
+# instead of silently dirtying the fixture for every other test.
+
+[dependencies]
+neomacs-test-env.workspace = true
+fs4.workspace = true
+tempfile.workspace = true
+getrandom.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+wait-timeout.workspace = true
+

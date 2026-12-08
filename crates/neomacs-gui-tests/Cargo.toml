@@ -1,0 +1,91 @@
+[package]
+name = "neomacs-gui-tests"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+# This crate exists only for its integration tests and shared GUI test harness.
+# It drives Neomacs native GUI runs through deterministic text/PNG artifacts
+# instead of relying on manual window inspection.
+#
+# Every file in tests/ is a module of the ONE gui test binary rooted at
+# tests/gui.rs, except native_display, which the native display contract
+# selects with --test. Each former per-file binary linked the display stack
+# again; nextest runs every test in its own process.
+autotests = false
+
+[features]
+# A real DMA-BUF/validation-layer tier, selected explicitly by the hardware gate.
+native-video-validation = ["dep:neomacs-video"]
+# Enable tests that drive native macOS NSMenu/NSToolbar via the opt-in
+# `gui-test-control` feature built into the target `neomacs` binary.
+gui-test-control = []
+
+[[test]]
+name = "gui"
+path = "tests/gui.rs"
+
+[[test]]
+name = "native_display"
+path = "tests/native_display.rs"
+
+# The fixture mock has no unit tests; skip linking an empty test harness.
+[[bin]]
+name = "neomacs-telega-fixture-mock"
+path = "src/bin/neomacs-telega-fixture-mock.rs"
+test = false
+
+# #359 diagnostic tool (GNU GTK3/XWayland vs native Neo Wayland font
+# rasterization). Not a pass/fail test row: requires real gsd-xsettings,
+# full GNOME schemas, and stops on the first difference for a reference
+# decision. Skip linking an empty test harness.
+[[bin]]
+name = "neomacs-font-xwayland-parity"
+path = "src/bin/neomacs-font-xwayland-parity.rs"
+test = false
+
+[dependencies]
+getrandom.workspace = true
+neomacs-infra.workspace = true
+neomacs-test-env.workspace = true
+neomacs-test-oracle.workspace = true
+image.workspace = true
+serde_json = "1"
+serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+# Lexer, parser and manifest reader for `src/wall_clock_guard_test.rs`.
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "3.0.3", features = ["full", "visit"] }
+toml.workspace = true
+neomacs-test-fonts.workspace = true
+winit.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+strum.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation.workspace = true
+
+# The mock's terminal-signal observer needs signal(2) and write(2).
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+neomacs-melpa-test-support.workspace = true
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+x11-dl.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+neomacs-video = { workspace = true, optional = true, features = ["native-validation-fixtures"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }

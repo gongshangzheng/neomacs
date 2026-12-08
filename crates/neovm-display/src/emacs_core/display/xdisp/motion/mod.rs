@@ -1,0 +1,1371 @@
+//! Measured display-row motion shared by Lisp motion and window scrolling.
+//!
+//! GNU's interactive `vertical-motion` uses the same display iterator as
+//! redisplay. Retained rows are a fast path, not a substitute for measurement.
+//! GNU's intentionally different batch engine stays in `editing/indent`.
+
+mod measurement;
+pub(crate) mod paging;
+pub(crate) mod pixels;
+pub(crate) mod policy;
+pub(crate) mod recenter;
+pub(crate) use policy::ScrollGoal;
+
+use crate::window::DisplayFrameExt;
+use crate::window::DisplayFrameManagerExt;
+use crate::window::display::WindowDisplayContextExt;
+use crate::window::{DisplayRowSnapshot, FrameId, WindowDisplaySnapshot, WindowId};
+use neovm_edit::buffer::{AccessibleCharRange, BufferId, LispCharPos1};
+use neovm_edit::emacs_core::display_metrics::{
+    LineWrap, MeasuredMotion, MotionEngine, MotionRequest,
+};
+use neovm_eval::emacs_core::eval::Context;
+use neovm_value::error::{Flow, LispCondition, signal};
+use neovm_value::value::Value;
+
+/// GNU's own branch, `if (noninteractive)` (`src/indent.c:2280`).
+///
+/// The batch engine is the only producer of `ComputeMotion`; see the
+/// `MotionEngine` type documentation in the edit layer's display metrics.
+pub(crate) fn engine_for_context(eval: &Context) -> MotionEngine {
+    if eval.noninteractive() {
+        MotionEngine::ComputeMotion
+    } else {
+        MotionEngine::DisplayIterator
+    }
+}
+
+/// Exhausting measured coverage is not proof of reaching a buffer boundary.
+/// Keep that distinction inside the resolver; only settled motion may be
+/// returned to a caller that will commit point or window-start.
+enum RowMotion {
+    Complete(MeasuredMotion),
+    AccessibleBoundary(MeasuredMotion),
+    NeedsMoreRows,
+    /// Snapshot omitted per-character display points (`RowGeometryOnly`),
+    /// and a mixed display-string row needs points before the target row can
+    /// be determined.
+    NeedsPoints,
+    /// Snapshot omitted per-character display points (`RowGeometryOnly`),
+    /// but the target row, `moved` count, and optional `source_floor` are
+    /// already known — only the goal-column point lookup on that single row
+    /// remains.
+    NeedsGoalColumnRow {
+        target: paging::TargetRowIdentity,
+        viewport_anchor: LispCharPos1,
+        target_row_index: usize,
+        moved: i64,
+        source_floor: Option<LispCharPos1>,
+    },
+}
+
+impl RowMotion {
+    fn settled(self) -> Option<MeasuredMotion> {
+        match self {
+            Self::Complete(motion) | Self::AccessibleBoundary(motion) => Some(motion),
+            Self::NeedsMoreRows | Self::NeedsPoints | Self::NeedsGoalColumnRow { .. } => None,
+        }
+    }
+}
+
+fn motion_window(
+    eval: &Context,
+    window: Option<WindowId>,
+    current_buffer: BufferId,
+) -> Option<(FrameId, WindowId)> {
+    let (frame_id, window_id) = if let Some(window_id) = window {
+        let frame_id = eval.frame_manager().find_window_frame_id(window_id)?;
+        (frame_id, window_id)
+    } else {
+        let frame = eval.frame_manager().selected_frame()?;
+        (frame.id, frame.selected_window)
+    };
+    let leaf = eval.frame_manager().get(frame_id)?.find_window(window_id)?;
+    (leaf.buffer_id() == Some(current_buffer)).then_some((frame_id, window_id))
+}
+
+/// Text rows extracted from a [`WindowDisplaySnapshot`], ordered by `row`.
+///
+/// Real snapshots store their text rows as one contiguous, already-sorted run
+/// (optionally bracketed by chrome rows), so `Borrowed` avoids the per-call
+/// `Vec` allocation and `sort_by_key` on the `vertical-motion` hot path.
+/// Interleaved non-text rows or out-of-order `row` numbers fall back to
+/// `Owned` with identical semantics.
+pub(super) enum SnapshotTextRows<'a> {
+    Borrowed(&'a [DisplayRowSnapshot]),
+    Owned(Vec<&'a DisplayRowSnapshot>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SnapshotTextRowsRef<'b, 'a> {
+    Borrowed(&'a [DisplayRowSnapshot]),
+    Owned(&'b [&'a DisplayRowSnapshot]),
+}
+
+pub(super) enum SnapshotTextRowsIter<'b, 'a> {
+    Borrowed(std::slice::Iter<'a, DisplayRowSnapshot>),
+    Owned(std::iter::Copied<std::slice::Iter<'b, &'a DisplayRowSnapshot>>),
+}
+
+impl<'b, 'a> Iterator for SnapshotTextRowsIter<'b, 'a> {
+    type Item = &'a DisplayRowSnapshot;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Borrowed(iter) => iter.next(),
+            Self::Owned(iter) => iter.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Borrowed(iter) => iter.size_hint(),
+            Self::Owned(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl<'b, 'a> DoubleEndedIterator for SnapshotTextRowsIter<'b, 'a> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Borrowed(iter) => iter.next_back(),
+            Self::Owned(iter) => iter.next_back(),
+        }
+    }
+}
+
+impl ExactSizeIterator for SnapshotTextRowsIter<'_, '_> {}
+
+impl<'a> SnapshotTextRows<'a> {
+    #[inline]
+    pub(super) fn as_ref(&self) -> SnapshotTextRowsRef<'_, 'a> {
+        match self {
+            Self::Borrowed(rows) => SnapshotTextRowsRef::Borrowed(rows),
+            Self::Owned(rows) => SnapshotTextRowsRef::Owned(rows.as_slice()),
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Borrowed(rows) => rows.len(),
+            Self::Owned(rows) => rows.len(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub(super) fn get(&self, index: usize) -> Option<&'a DisplayRowSnapshot> {
+        match self {
+            Self::Borrowed(rows) => rows.get(index),
+            Self::Owned(rows) => rows.get(index).copied(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn at(&self, index: usize) -> &'a DisplayRowSnapshot {
+        match self {
+            Self::Borrowed(rows) => &rows[index],
+            Self::Owned(rows) => rows[index],
+        }
+    }
+
+    #[inline]
+    pub(super) fn first(&self) -> Option<&'a DisplayRowSnapshot> {
+        match self {
+            Self::Borrowed(rows) => rows.first(),
+            Self::Owned(rows) => rows.first().copied(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn last(&self) -> Option<&'a DisplayRowSnapshot> {
+        match self {
+            Self::Borrowed(rows) => rows.last(),
+            Self::Owned(rows) => rows.last().copied(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn pop(&mut self) {
+        match self {
+            Self::Borrowed(rows) => {
+                if let Some((_, rest)) = rows.split_last() {
+                    *rows = rest;
+                }
+            }
+            Self::Owned(rows) => {
+                rows.pop();
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn truncate(&mut self, max_len: usize) {
+        match self {
+            Self::Borrowed(rows) => {
+                if rows.len() > max_len {
+                    *rows = &rows[..max_len];
+                }
+            }
+            Self::Owned(rows) => rows.truncate(max_len),
+        }
+    }
+
+    #[inline]
+    pub(super) fn iter(&self) -> SnapshotTextRowsIter<'_, 'a> {
+        self.as_ref().iter()
+    }
+
+    #[inline]
+    pub(super) fn slice<R>(&self, range: R) -> SnapshotTextRowsRef<'_, 'a>
+    where
+        R: std::slice::SliceIndex<[DisplayRowSnapshot], Output = [DisplayRowSnapshot]>
+            + std::slice::SliceIndex<[&'a DisplayRowSnapshot], Output = [&'a DisplayRowSnapshot]>,
+    {
+        self.as_ref().slice(range)
+    }
+
+    #[inline]
+    pub(super) fn has_contiguous_y(&self) -> bool {
+        self.as_ref().has_contiguous_y()
+    }
+}
+
+impl std::ops::Index<usize> for SnapshotTextRows<'_> {
+    type Output = DisplayRowSnapshot;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        self.at(index)
+    }
+}
+
+impl<'b, 'a> SnapshotTextRowsRef<'b, 'a> {
+    #[inline]
+    pub(super) fn len(self) -> usize {
+        match self {
+            Self::Borrowed(rows) => rows.len(),
+            Self::Owned(rows) => rows.len(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn first(self) -> Option<&'a DisplayRowSnapshot> {
+        match self {
+            Self::Borrowed(rows) => rows.first(),
+            Self::Owned(rows) => rows.first().copied(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn last(self) -> Option<&'a DisplayRowSnapshot> {
+        match self {
+            Self::Borrowed(rows) => rows.last(),
+            Self::Owned(rows) => rows.last().copied(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(self, index: usize) -> Option<&'a DisplayRowSnapshot> {
+        match self {
+            Self::Borrowed(rows) => rows.get(index),
+            Self::Owned(rows) => rows.get(index).copied(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn at(self, index: usize) -> &'a DisplayRowSnapshot {
+        match self {
+            Self::Borrowed(rows) => &rows[index],
+            Self::Owned(rows) => rows[index],
+        }
+    }
+
+    #[inline]
+    pub(super) fn iter(self) -> SnapshotTextRowsIter<'b, 'a> {
+        match self {
+            Self::Borrowed(rows) => SnapshotTextRowsIter::Borrowed(rows.iter()),
+            Self::Owned(rows) => SnapshotTextRowsIter::Owned(rows.iter().copied()),
+        }
+    }
+
+    #[inline]
+    pub(super) fn slice<R>(self, range: R) -> Self
+    where
+        R: std::slice::SliceIndex<[DisplayRowSnapshot], Output = [DisplayRowSnapshot]>
+            + std::slice::SliceIndex<[&'a DisplayRowSnapshot], Output = [&'a DisplayRowSnapshot]>,
+    {
+        match self {
+            Self::Borrowed(rows) => Self::Borrowed(&rows[range]),
+            Self::Owned(rows) => Self::Owned(&rows[range]),
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_contiguous_y(self) -> bool {
+        match self {
+            Self::Borrowed(rows) => rows
+                .windows(2)
+                .all(|pair| pair[0].y + pair[0].height == pair[1].y),
+            Self::Owned(rows) => rows
+                .windows(2)
+                .all(|pair| pair[0].y + pair[0].height == pair[1].y),
+        }
+    }
+}
+
+impl std::ops::Index<usize> for SnapshotTextRowsRef<'_, '_> {
+    type Output = DisplayRowSnapshot;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        self.at(index)
+    }
+}
+
+#[inline]
+fn is_snapshot_text_row(row: &DisplayRowSnapshot) -> bool {
+    row.start_buffer_pos.is_some() && row.end_buffer_pos.is_some()
+}
+
+fn snapshot_text_rows(snapshot: &WindowDisplaySnapshot) -> SnapshotTextRows<'_> {
+    let all = snapshot.rows.as_slice();
+    let mut start: Option<usize> = None;
+    let mut end: usize = 0;
+    let mut prev_row: i64 = i64::MIN;
+    let mut contiguous_and_sorted = true;
+    for (idx, row) in all.iter().enumerate() {
+        if is_snapshot_text_row(row) {
+            match start {
+                None => {
+                    start = Some(idx);
+                    end = idx + 1;
+                    prev_row = row.row;
+                }
+                Some(_) => {
+                    if idx != end || row.row < prev_row {
+                        contiguous_and_sorted = false;
+                        break;
+                    }
+                    end = idx + 1;
+                    prev_row = row.row;
+                }
+            }
+        }
+    }
+    if contiguous_and_sorted {
+        return match start {
+            Some(s) => SnapshotTextRows::Borrowed(&all[s..end]),
+            None => SnapshotTextRows::Borrowed(&[]),
+        };
+    }
+    let mut rows: Vec<&DisplayRowSnapshot> =
+        all.iter().filter(|row| is_snapshot_text_row(row)).collect();
+    rows.sort_by_key(|row| row.row);
+    SnapshotTextRows::Owned(rows)
+}
+
+fn snapshot_row_index_for_pos_ref(
+    rows: SnapshotTextRowsRef<'_, '_>,
+    pos: LispCharPos1,
+) -> Option<usize> {
+    rows.iter().position(|row| {
+        row.start_buffer_pos.is_some_and(|start| start <= pos)
+            && row.end_buffer_pos.is_some_and(|end| pos <= end)
+    })
+}
+
+fn snapshot_row_index_for_pos(rows: &SnapshotTextRows<'_>, pos: LispCharPos1) -> Option<usize> {
+    snapshot_row_index_for_pos_ref(rows.as_ref(), pos)
+}
+
+/// The row a display-motion origin belongs to.
+///
+/// GNU never asks which row contains a position.  `Fvertical_motion` reseats at
+/// the start of the origin's line, walks forward to the origin, and -- when that
+/// walk overshoots a line that is truncated on the right (`it.line_wrap ==
+/// TRUNCATE && it.current_x >= it.last_visible_x`) -- backtracks one line,
+/// landing back on the truncated row itself (src/indent.c:2393-2400, "We might
+/// overshoot if lines are truncated and point lies beyond the right margin").
+///
+/// A row answers the same question with its span, and a right-truncated row's
+/// span stops where the drawing stopped (`find_row_edges` gives it
+/// `it->current.pos` for `maxpos`, src/xdisp.c:25269), so a position beyond the
+/// right margin falls in the gap before the next row starts instead of in any
+/// row at all.  Rows partition the source, so such a gap is always text a row
+/// stopped drawing without ending its line, and that row owns the origin --
+/// which is exactly the row GNU's overshoot correction lands on.
+fn snapshot_row_index_for_pos_or_truncated_line_ref(
+    rows: SnapshotTextRowsRef<'_, '_>,
+    pos: LispCharPos1,
+    end_lisp: LispCharPos1,
+) -> Option<usize> {
+    if let Some(index) = snapshot_row_index_for_pos_ref(rows, pos) {
+        return Some(index);
+    }
+    rows.iter().enumerate().rev().find_map(|(index, row)| {
+        // A next row bounds an omitted (e.g. truncated) source tail. Without
+        // one, only an explicitly measured truncation boundary grants ownership.
+        let inside_line = match rows.get(index + 1).and_then(|next| next.start_buffer_pos) {
+            Some(next_start) => pos < next_start,
+            None => row
+                .truncated_end_buffer_pos
+                .is_some_and(|end| pos <= end.min(end_lisp)),
+        };
+        (row.start_buffer_pos.is_some_and(|start| start <= pos) && inside_line).then_some(index)
+    })
+}
+
+fn snapshot_row_index_for_pos_or_truncated_line(
+    rows: &SnapshotTextRows<'_>,
+    pos: LispCharPos1,
+    end_lisp: LispCharPos1,
+) -> Option<usize> {
+    snapshot_row_index_for_pos_or_truncated_line_ref(rows.as_ref(), pos, end_lisp)
+}
+
+/// The pixel height of the screen line holding POS.
+///
+/// GNU's `Fline_pixel_height` runs `start_display` at point and then
+/// `move_it_by_lines (&it, 0)` (src/xdisp.c), so the answer does not depend
+/// on POS lying inside the window's current rows.  Lay out rows from POS's
+/// source line, as vertical motion does, and grow the row budget until a row
+/// holds POS.  `None` means no frontend can lay the window out now.
+pub(crate) fn screen_line_height_at(
+    eval: &mut Context,
+    frame: FrameId,
+    window: WindowId,
+    buffer: BufferId,
+    pos: LispCharPos1,
+) -> Result<Option<i64>, Flow> {
+    // Lisp run by a layout query (a mode-line `:eval`, a fontification
+    // function) cannot start another one.  GNU measures there; falling back
+    // is closer to that than signaling, as nested chrome Position queries
+    // already do in `query_window_layout_scope`.
+    if eval.window_layout_query_running() {
+        return Ok(None);
+    }
+    let Some(source) = eval.edit.buffers.get(buffer) else {
+        return Ok(None);
+    };
+    let start = measurement::backtrack(source, pos, 0);
+    let end = source.accessible_char_region().end_lisp();
+    // The common case needs only the complete first screen row. A wrapped
+    // point can still grow the measured prefix using the existing retry.
+    let mut count = std::num::NonZeroUsize::MIN;
+    loop {
+        let Some(snapshot) = measurement::query(eval, frame, window, buffer, start, count)? else {
+            return Ok(None);
+        };
+        let rows = snapshot_text_rows(&snapshot);
+        if let Some(index) = snapshot_row_index_for_pos_or_truncated_line(&rows, pos, end) {
+            return Ok(Some(rows[index].height));
+        }
+        // Rows already past POS, or fewer rows than asked for, mean more rows
+        // cannot place it.
+        let covered_pos = rows
+            .last()
+            .and_then(|row| row.end_buffer_pos)
+            .is_some_and(|row_end| row_end >= pos.min(end));
+        if rows.len() < count.get() || covered_pos {
+            return Ok(None);
+        }
+        let Some(next) = count
+            .get()
+            .checked_mul(2)
+            .and_then(std::num::NonZeroUsize::new)
+        else {
+            return Ok(None);
+        };
+        count = next;
+    }
+}
+
+enum StopAfterAnchor {
+    Found(usize, LispCharPos1),
+    NeedsMoreRows,
+    NeedsPoints,
+}
+
+/// Leave pushed replacement text without discarding the physical rows crossed.
+/// GNU's move_it_by_lines advances out of a replacing string before returning
+/// a buffer point. Its vpos still counts those rows.
+fn stop_after_source_anchor(
+    snapshot: &WindowDisplaySnapshot,
+    rows: &SnapshotTextRows<'_>,
+    from: usize,
+    anchor: LispCharPos1,
+) -> StopAfterAnchor {
+    for (index, row) in rows.iter().enumerate().skip(from) {
+        let Some(start) = row.start_buffer_pos else {
+            return StopAfterAnchor::NeedsMoreRows;
+        };
+        let Some(end) = row.end_buffer_pos else {
+            return StopAfterAnchor::NeedsMoreRows;
+        };
+        if start > anchor {
+            return StopAfterAnchor::Found(index, start);
+        }
+        if end > anchor {
+            if !snapshot.content_kind.has_points() {
+                return StopAfterAnchor::NeedsPoints;
+            }
+            // Only the final mixed row needs a glyph scan. String-only rows
+            // are skipped in O(1), keeping the entire walk O(rows + points).
+            let Some(target) = snapshot
+                .iter_row_points(row.row)
+                .filter(|point| point.buffer_pos > anchor)
+                .map(|point| point.buffer_pos)
+                .chain(std::iter::once(end))
+                .min()
+            else {
+                return StopAfterAnchor::NeedsMoreRows;
+            };
+            return StopAfterAnchor::Found(index, target);
+        }
+    }
+    StopAfterAnchor::NeedsMoreRows
+}
+
+/// One place on a screen row where GNU's goal-column walk can come to rest.
+///
+/// GNU reaches a `vertical-motion` goal column with
+/// `move_it_in_display_line (&it, ZV, first_x + to_x, MOVE_TO_X)`
+/// (src/indent.c:2540), and `move_it_in_display_line_to` has TWO ways to stop:
+/// at a glyph that reaches the goal x, or -- when the goal is past everything
+/// the row draws -- where the DISPLAY LINE itself ends. Naming both as stops
+/// keeps that second exit from being an afterthought: a row's end is a
+/// position in its own right, and on a newline-terminated row it is the
+/// newline, which sits one column past the last glyph because it draws none.
+#[derive(Clone, Copy)]
+struct RowGoalStop {
+    col: i64,
+    x: i64,
+    pos: LispCharPos1,
+}
+
+impl RowGoalStop {
+    /// Ordering key for "the LAST stop that does not pass the goal column".
+    ///
+    /// GNU's `MOVE_TO_X` walk places a glyph only while it still fits before
+    /// the goal, and backs up to `x_before_this_char` as soon as one would
+    /// pass it (src/xdisp.c:10385-10400), so the answer is the greatest stop
+    /// column that is `<= goal` -- never the nearer stop beyond it.  Measured
+    /// under GNU Emacs 31.0.90 on a 24-column window whose row starts with a
+    /// TAB: goal columns 1 through 7 all answer the TAB's own position at
+    /// column 0, and only goal 8 reaches the glyph after it.
+    fn reach_key(self, target_col: i64) -> (i64, i64, i64, i64) {
+        let reached = self.col <= target_col;
+        // Among reachable stops take the greatest column; among unreachable
+        // ones (a goal before the row's first stop) take the smallest.
+        let order = if reached { self.col } else { -self.col };
+        (i64::from(reached), order, self.x, self.pos.as_i64())
+    }
+}
+
+/// Every stop the goal-column walk may land on for one row: the drawn glyphs,
+/// then the row's own end boundary.
+fn row_goal_stops(
+    snapshot: &WindowDisplaySnapshot,
+    row: &DisplayRowSnapshot,
+    wrap: LineWrap,
+) -> impl Iterator<Item = RowGoalStop> {
+    let admit_edge = wrap.goal_stops_at_row_edge();
+    let glyphs = snapshot
+        .iter_row_points(row.row)
+        // A marker column IS a goal stop, except under WORD_WRAP. Overlay
+        // `before-string`/`after-string` spans are always goal stops at their
+        // anchor position (GNU `move_it_in_display_line_to`, src/xdisp.c:10385).
+        .filter(move |point| point.role.is_goal_stop(admit_edge))
+        .map(|point| RowGoalStop {
+            col: point.col,
+            x: point.x,
+            pos: point.buffer_pos,
+        });
+    let row_end = row.end_buffer_pos.map(|pos| RowGoalStop {
+        col: row.end_col,
+        x: row.end_x,
+        pos,
+    });
+    glyphs.chain(row_end)
+}
+
+/// The position a `(COLS . LINES)` goal lands on within one published row.
+///
+/// `cols` stays exactly as Lisp wrote it: the snapshot's columns are
+/// WINDOW-relative (`DisplayPointSnapshot::col` is measured from the text
+/// area's left edge), which is the space GNU's goal is already expressed in.
+/// GNU has to add `it->first_visible_x` (`src/indent.c:2540`) only because its
+/// walk counts from the LINE start; the scanner in `editing/indent` does the same for
+/// the same reason (`ScreenLineExtent::goal_col_in_line_space`), and doing it
+/// here as well would apply the hscroll twice.
+fn snapshot_target_pos_on_row(
+    snapshot: &WindowDisplaySnapshot,
+    row: &DisplayRowSnapshot,
+    cols: Option<i64>,
+    wrap: LineWrap,
+) -> Option<LispCharPos1> {
+    // GNU `vertical-motion` (`src/indent.c:2463-2466`) adds `lnum_pixel_width`
+    // to `to_x` so Lisp column 0 targets the first text column after the
+    // line-number gutter, whereas `DisplayPointSnapshot::col` includes the
+    // gutter (`it.hpos`).
+    let Some(target_col) = cols.map(|col| col.max(0).saturating_add(snapshot.line_number_cols))
+    else {
+        return row.start_buffer_pos;
+    };
+    row_goal_stops(snapshot, row, wrap)
+        .max_by_key(|stop| stop.reach_key(target_col))
+        .map(|stop| stop.pos)
+        .or(row.start_buffer_pos)
+}
+
+/// Resolve motion from fresh retained rows or the canonical row producer.
+/// No point, viewport marker, or presentation is committed here.
+pub(crate) fn resolve(
+    eval: &mut Context,
+    request: MotionRequest,
+) -> Result<Option<MeasuredMotion>, Flow> {
+    Ok(resolve_with_snapshot(eval, request)?.map(|(motion, _)| motion))
+}
+
+/// Resolve a motion request directly against an already-measured snapshot
+/// produced earlier in the same scroll plan without issuing another walk.
+pub(crate) fn resolve_on_snapshot(
+    eval: &mut Context,
+    snapshot: &WindowDisplaySnapshot,
+    request: MotionRequest,
+) -> Option<MeasuredMotion> {
+    let (accessible, wrap) = motion_parameters(eval, request)?;
+    vertical_motion_on_rows(snapshot, request, accessible, wrap).settled()
+}
+
+/// Resolve motion and return the offscreen measurement snapshot when the
+/// canonical row producer ran (returns `None` for the snapshot when settled
+/// from the already-retained viewport snapshot).
+pub(crate) fn resolve_with_snapshot(
+    eval: &mut Context,
+    request: MotionRequest,
+) -> Result<Option<(MeasuredMotion, Option<WindowDisplaySnapshot>)>, Flow> {
+    resolve_with_snapshot_min_rows(eval, request, None)
+}
+
+/// Like [`resolve_with_snapshot`], but ensures a forward offscreen walk
+/// measures at least `min_rows` rows so callers (e.g. burst `scroll-up` with
+/// `scroll-preserve-screen-position`) can carry the full viewport snapshot
+/// forward for the next scroll command without a second walk.
+pub(crate) fn resolve_with_snapshot_min_rows(
+    eval: &mut Context,
+    request: MotionRequest,
+    min_rows: Option<std::num::NonZeroUsize>,
+) -> Result<Option<(MeasuredMotion, Option<WindowDisplaySnapshot>)>, Flow> {
+    if !engine_for_context(eval).uses_display_rows() {
+        return Ok(None);
+    }
+    let Some((frame_id, window_id)) = motion_window(eval, request.window, request.buffer) else {
+        return Ok(None);
+    };
+    let request = MotionRequest {
+        window: Some(window_id),
+        ..request
+    };
+    let Some((accessible, wrap)) = motion_parameters(eval, request) else {
+        return Ok(None);
+    };
+    if let Some(current) =
+        eval.window_display_snapshot_freshness(frame_id, window_id, request.buffer)
+    {
+        if let Some(snapshot) =
+            eval.fresh_window_display_snapshot_for(frame_id, window_id, &current)
+            && let Some(motion) =
+                vertical_motion_on_rows(snapshot, request, accessible, wrap).settled()
+        {
+            return Ok(Some((motion, None)));
+        }
+        if let Some(snapshot) =
+            eval.fresh_viewport_or_scroll_carried_snapshot_for(frame_id, window_id, &current)
+        {
+            match vertical_motion_on_rows(&snapshot, request, accessible, wrap) {
+                RowMotion::Complete(motion) | RowMotion::AccessibleBoundary(motion) => {
+                    return Ok(Some((motion, None)));
+                }
+                RowMotion::NeedsGoalColumnRow {
+                    target,
+                    viewport_anchor,
+                    target_row_index,
+                    moved,
+                    source_floor,
+                } => {
+                    if let Some(motion) = resolve_goal_column_on_target_row(
+                        eval,
+                        frame_id,
+                        window_id,
+                        request,
+                        target,
+                        viewport_anchor,
+                        target_row_index,
+                        snapshot.line_number_cols,
+                        accessible,
+                        wrap,
+                        moved,
+                        source_floor,
+                    )? {
+                        return Ok(Some((motion, None)));
+                    }
+                }
+                RowMotion::NeedsMoreRows | RowMotion::NeedsPoints => {}
+            }
+        }
+    }
+
+    // GNU reruns the display iterator when redisplay's rows are unavailable.
+    // The column scanner cannot substitute for that walk: display strings,
+    // proportional faces and replacements can change the row boundaries.
+    Ok(
+        measurement::resolve_with_snapshot_min_rows(eval, frame_id, window_id, request, min_rows)?
+            .map(|(motion, snapshot)| (motion, Some(snapshot))),
+    )
+}
+
+/// Answer `window_scroll_line_based`'s backward viewport end (`visible_height`
+/// rows from `new_start`) and last visible row start (`visible_height - 1`)
+/// directly from the backward walk's snapshot spliced with the retained
+/// viewport snapshot, avoiding a second offscreen `Rows` walk per scroll-down.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_backward_screen_line_viewport_from_snapshot(
+    eval: &Context,
+    frame_id: FrameId,
+    window_id: WindowId,
+    buffer_id: BufferId,
+    backward_snapshot: &WindowDisplaySnapshot,
+    viewport_start: LispCharPos1,
+    new_start: LispCharPos1,
+    visible_height: i64,
+    body_height: i64,
+) -> Option<(
+    LispCharPos1,
+    Option<LispCharPos1>,
+    Option<WindowDisplaySnapshot>,
+)> {
+    use crate::window::display::WindowDisplayContextExt;
+    use neovm_edit::emacs_core::edit_host::EditHost;
+
+    let visible_rows = usize::try_from(visible_height.max(1)).ok()?;
+    let carry_rows = usize::try_from(body_height.max(visible_height).max(1)).ok()?;
+    let buffer = eval.edit.buffers.get(buffer_id)?;
+    let accessible = buffer.accessible_char_region();
+    if eval
+        .variables()
+        .value_in_buffer_by_name(Some(buffer), "selective-display")
+        .is_some_and(|value| !value.is_nil() && value.as_fixnum() != Some(0))
+    {
+        return None;
+    }
+
+    let back_rows = snapshot_text_rows(backward_snapshot);
+    let p0 = back_rows
+        .iter()
+        .position(|row| row.start_buffer_pos == Some(new_start))?;
+    let mut spliced: Vec<(&WindowDisplaySnapshot, &DisplayRowSnapshot)> =
+        Vec::with_capacity(carry_rows + 1);
+
+    // First check if the backward snapshot itself already covers `visible_rows + 1`
+    // rows from `new_start` (or reaches EOB), which needs no retained splice.
+    let self_tail = back_rows.slice(p0..);
+    if self_tail.len() > visible_rows {
+        let exclusive_end = self_tail[visible_rows].start_buffer_pos?;
+        let last_visible = self_tail[visible_rows - 1].start_buffer_pos;
+        let carried = (self_tail.len() >= carry_rows
+            || self_tail.last().and_then(|row| row.end_buffer_pos) == Some(accessible.end_lisp()))
+        .then(|| {
+            let mut y = 0i64;
+            paging::build_spliced_carried_snapshot(
+                window_id,
+                backward_snapshot,
+                self_tail.iter().take(carry_rows).map(|row| {
+                    let top = y;
+                    y = y.saturating_add(row.height.max(1));
+                    (backward_snapshot, row, top)
+                }),
+            )
+        });
+        return Some((exclusive_end, last_visible, carried));
+    }
+    if self_tail.last().and_then(|row| row.end_buffer_pos) == Some(accessible.end_lisp()) {
+        let last_visible = self_tail.last().and_then(|row| row.start_buffer_pos);
+        let mut y = 0i64;
+        let carried = paging::build_spliced_carried_snapshot(
+            window_id,
+            backward_snapshot,
+            self_tail.iter().take(carry_rows).map(|row| {
+                let top = y;
+                y = y.saturating_add(row.height.max(1));
+                (backward_snapshot, row, top)
+            }),
+        );
+        return Some((accessible.end_lisp(), last_visible, Some(carried)));
+    }
+
+    // Otherwise splice `backward_snapshot[new_start .. viewport_start]` with
+    // the fresh retained or scroll-carried viewport snapshot at `viewport_start`.
+    let retained =
+        eval.fresh_viewport_or_scroll_carried_snapshot(frame_id, window_id, buffer_id)?;
+    let retained_rows = snapshot_text_rows(&retained);
+    let retained_first = retained_rows.first()?;
+    if retained_first.start_buffer_pos != Some(viewport_start) {
+        return None;
+    }
+    if backward_snapshot.line_number_cols != retained.line_number_cols {
+        return None;
+    }
+    if !paging::line_number_column_width_unchanged(
+        eval,
+        frame_id,
+        window_id,
+        buffer,
+        &retained,
+        viewport_start,
+        new_start,
+        retained_rows.last().and_then(|r| r.end_buffer_pos),
+    ) {
+        return None;
+    }
+    if !paging::is_clean_line_boundary(buffer, viewport_start, accessible) {
+        return None;
+    }
+    let p1 = back_rows
+        .slice(p0 + 1..)
+        .iter()
+        .position(|row| row.start_buffer_pos == Some(viewport_start))
+        .map(|offset| p0 + 1 + offset)?;
+    let sync_row = back_rows.at(p1);
+    if sync_row.end_buffer_pos != retained_first.end_buffer_pos
+        || sync_row.height != retained_first.height
+        || sync_row.end_source != retained_first.end_source
+    {
+        return None;
+    }
+
+    spliced.extend(
+        back_rows
+            .slice(p0..p1)
+            .iter()
+            .map(|row| (backward_snapshot, row)),
+    );
+    spliced.extend(retained_rows.iter().map(|row| (&*retained, row)));
+
+    let make_carried = |items: &[(&WindowDisplaySnapshot, &DisplayRowSnapshot)]| {
+        let mut y = 0i64;
+        paging::build_spliced_carried_snapshot(
+            window_id,
+            &retained,
+            items.iter().take(carry_rows).map(|(snap, row)| {
+                let top = y;
+                y = y.saturating_add(row.height.max(1));
+                (*snap, *row, top)
+            }),
+        )
+    };
+
+    if spliced.len() > visible_rows {
+        let exclusive_end = spliced[visible_rows].1.start_buffer_pos?;
+        let last_visible = spliced[visible_rows - 1].1.start_buffer_pos;
+        let carried = (spliced.len() >= carry_rows
+            || spliced.last().and_then(|(_, row)| row.end_buffer_pos)
+                == Some(accessible.end_lisp()))
+        .then(|| make_carried(&spliced));
+        Some((exclusive_end, last_visible, carried))
+    } else if spliced.last().and_then(|(_, row)| row.end_buffer_pos) == Some(accessible.end_lisp())
+    {
+        let last_visible = spliced.last().and_then(|(_, row)| row.start_buffer_pos);
+        Some((
+            accessible.end_lisp(),
+            last_visible,
+            Some(make_carried(&spliced)),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Check whether `point` lies inside the first `body_height` rows of a fresh
+/// retained or scroll-carried viewport snapshot starting at `window_start`.
+pub(crate) fn point_visible_in_fresh_or_carried_viewport(
+    eval: &Context,
+    frame_id: FrameId,
+    window_id: WindowId,
+    buffer_id: BufferId,
+    window_start: LispCharPos1,
+    point: LispCharPos1,
+    body_height: i64,
+) -> bool {
+    let Some(snapshot) =
+        eval.fresh_viewport_or_scroll_carried_snapshot(frame_id, window_id, buffer_id)
+    else {
+        return false;
+    };
+    let Some(buffer) = eval.edit.buffers.get(buffer_id) else {
+        return false;
+    };
+    let accessible = buffer.accessible_char_region();
+    let max_rows = usize::try_from(body_height.max(1)).unwrap_or(1);
+    let mut rows = snapshot_text_rows(&snapshot);
+    rows.truncate(max_rows);
+    if rows.first().and_then(|r| r.start_buffer_pos) != Some(window_start) {
+        return false;
+    }
+    snapshot_row_index_for_pos_or_truncated_line(&rows, point, accessible.end_lisp()).is_some()
+}
+
+fn motion_parameters(
+    eval: &mut Context,
+    request: MotionRequest,
+) -> Option<(AccessibleCharRange, LineWrap)> {
+    // Read wrapping after a query's Lisp callbacks, not before them. A plain
+    // row request has no goal-column walk and needs no wrapping lookup.
+    let wrap = match request.goal_column {
+        Some(_) => crate::emacs_core::window_cmds::window_line_wrap(
+            eval,
+            request.window.map(|id| Value::make_window(id.0)),
+            request.buffer,
+            MotionEngine::DisplayIterator,
+        ),
+        None => LineWrap::Truncate,
+    };
+    Some((
+        eval.edit
+            .buffers
+            .get(request.buffer)?
+            .accessible_char_region(),
+        wrap,
+    ))
+}
+
+/// Integer motion leaves an EOB overlay before returning a valid buffer point.
+/// Its physical distance is independent of the reachable-source-row view.
+/// GNU resets that distance only when the motion origin itself is ZV
+/// (`src/indent.c:2496-2525`), not whenever the current row happens to end there.
+fn integer_eob_overlay_motion(
+    snapshot: &WindowDisplaySnapshot,
+    request: MotionRequest,
+    end: LispCharPos1,
+    current: &DisplayRowSnapshot,
+    anchor_row: &DisplayRowSnapshot,
+) -> Option<RowMotion> {
+    use crate::window::EobOverlayMotionCoverage;
+
+    // A goal-column walk has a separate GNU traversal phase; this extent
+    // certifies the integer-LINES walk only.
+    if request.rows <= 0 || request.goal_column.is_some() || anchor_row.end_buffer_pos != Some(end)
+    {
+        return None;
+    }
+    let extent = match snapshot.eob_overlay_motion {
+        EobOverlayMotionCoverage::NotObserved => {
+            if !anchor_row.end_source.is_overlay_string() {
+                return None;
+            }
+            None
+        }
+        EobOverlayMotionCoverage::Incomplete { anchor } => {
+            if anchor != end && !anchor_row.end_source.is_overlay_string() {
+                return None;
+            }
+            None
+        }
+        EobOverlayMotionCoverage::Complete(extent) => {
+            if extent.anchor() == end {
+                Some(extent)
+            } else {
+                if !anchor_row.end_source.is_overlay_string() {
+                    return None;
+                }
+                None
+            }
+        }
+    };
+    if request.origin == end {
+        return Some(RowMotion::AccessibleBoundary(MeasuredMotion {
+            target: end,
+            moved: 0,
+        }));
+    }
+    let Some(extent) = extent else {
+        return Some(RowMotion::NeedsMoreRows);
+    };
+    let moved = anchor_row
+        .row
+        .checked_sub(current.row)
+        .filter(|distance| *distance >= 0)
+        .and_then(|distance| {
+            i64::try_from(extent.following_rows())
+                .ok()
+                .and_then(|tail| distance.checked_add(tail))
+        });
+    Some(match moved {
+        Some(moved) => RowMotion::AccessibleBoundary(MeasuredMotion { target: end, moved }),
+        None => RowMotion::NeedsMoreRows,
+    })
+}
+
+fn vertical_motion_on_rows(
+    snapshot: &WindowDisplaySnapshot,
+    request: MotionRequest,
+    accessible: AccessibleCharRange,
+    wrap: LineWrap,
+) -> RowMotion {
+    use crate::window::DisplayRowEndSource;
+
+    let mut rows = snapshot_text_rows(snapshot);
+    // Further EOB overlay rows carry the same anchor, so they are not distinct
+    // source landings. Keep their physical distance in the producer's extent
+    // instead of trying to recover it from repeated or sourceless rows.
+    while rows.len() > 1 {
+        let last = rows.at(rows.len() - 1);
+        let previous = rows.at(rows.len() - 2);
+        if !last.end_source.is_overlay_string()
+            || !previous.end_source.is_overlay_string()
+            || last.end_buffer_pos != Some(accessible.end_lisp())
+            || previous.end_buffer_pos != Some(accessible.end_lisp())
+        {
+            break;
+        }
+        rows.pop();
+    }
+    let Some(mut current_idx) =
+        snapshot_row_index_for_pos_or_truncated_line(&rows, request.origin, accessible.end_lisp())
+    else {
+        return RowMotion::NeedsMoreRows;
+    };
+    // At an interior after-string anchor, start where the source
+    // character resumes, after the inserted rows.
+    if request.origin < accessible.end_lisp() {
+        while rows[current_idx].end_source == DisplayRowEndSource::OverlayAfterString
+            && rows[current_idx].end_buffer_pos == Some(request.origin)
+        {
+            if current_idx + 1 == rows.len() {
+                return RowMotion::NeedsMoreRows;
+            }
+            current_idx += 1;
+        }
+    }
+    // A before-string inserts rows before the source cursor; positive motion
+    // begins where its buffer character resumes. Backwards motion still
+    // counts every inserted physical row.
+    if request.rows >= 0 {
+        while current_idx + 1 < rows.len()
+            && rows[current_idx].end_source == DisplayRowEndSource::OverlayBeforeString
+            && rows[current_idx].end_buffer_pos == Some(request.origin)
+        {
+            current_idx += 1;
+        }
+    }
+    let mut target_idx = (current_idx as i64).saturating_add(request.rows);
+    let mut source_floor = None;
+
+    // GNU's first positive step leaves the entire replacement at point; any
+    // remaining steps advance from that valid source position. Keep the
+    // original physical index so traversed replacement rows remain counted.
+    let current = rows.at(current_idx);
+    if let Some(motion) =
+        integer_eob_overlay_motion(snapshot, request, accessible.end_lisp(), current, current)
+    {
+        return motion;
+    }
+    if request.rows > 0 && current.end_source.is_overlay_string() {
+        if current.end_buffer_pos == Some(accessible.end_lisp()) {
+            return RowMotion::AccessibleBoundary(MeasuredMotion {
+                target: accessible.end_lisp(),
+                moved: 0,
+            });
+        }
+        let mut first_step = current_idx + 1;
+        while first_step < rows.len() && rows[first_step].end_source.is_overlay_string() {
+            first_step += 1;
+        }
+        if first_step == rows.len() {
+            return RowMotion::NeedsMoreRows;
+        }
+        target_idx = (first_step as i64).saturating_add(request.rows - 1);
+    }
+    // Zero motion reseats before the current logical line. Reaching an
+    // anchor from the preceding buffer newline is a valid source cursor;
+    // starting at BEGV already inside pushed text is not. Query the missing
+    // predecessor rather than treating the retained viewport edge as BEGV.
+    let zero_at_source_boundary = request.rows == 0
+        && current_idx > 0
+        && rows[current_idx - 1].end_source == DisplayRowEndSource::Buffer;
+    if request.rows == 0
+        && current_idx == 0
+        && request.origin > accessible.start_lisp()
+        && current.end_source.is_display_string()
+    {
+        return RowMotion::NeedsMoreRows;
+    }
+    if request.rows >= 0
+        && !zero_at_source_boundary
+        && current.end_source.is_display_string()
+        && current.end_buffer_pos == Some(request.origin)
+    {
+        let (after_idx, after_pos) =
+            match stop_after_source_anchor(snapshot, &rows, current_idx + 1, request.origin) {
+                StopAfterAnchor::Found(idx, pos) => (idx, pos),
+                StopAfterAnchor::NeedsMoreRows => return RowMotion::NeedsMoreRows,
+                StopAfterAnchor::NeedsPoints => return RowMotion::NeedsPoints,
+            };
+        let steps = if request.rows == 0 {
+            // GNU move_it_vertically_backward(dy=0) probes until the source
+            // cursor is valid, or until an explicit newline in a pushed
+            // string, then replays that many physical rows. A visual wrap is
+            // not the same cursor state as a string newline.
+            rows.slice(current_idx..after_idx)
+                .iter()
+                .position(|row| row.end_source == DisplayRowEndSource::DisplayStringNewline)
+                .map_or(after_idx - current_idx, |index| index + 1) as i64
+        } else {
+            request.rows
+        };
+        target_idx = (after_idx as i64).saturating_add(steps.saturating_sub(1).max(0));
+        source_floor = Some((after_idx, after_pos));
+    }
+
+    let before_first_row = target_idx < 0;
+    if before_first_row && rows[0].start_buffer_pos != Some(accessible.start_lisp()) {
+        return RowMotion::NeedsMoreRows;
+    }
+    if target_idx >= rows.len() as i64 {
+        // A viewport edge is not evidence of an accessible-buffer boundary.
+        let last_idx = rows.len() - 1;
+        if rows[last_idx].end_buffer_pos != Some(accessible.end_lisp()) {
+            return RowMotion::NeedsMoreRows;
+        }
+        if let Some(motion) = integer_eob_overlay_motion(
+            snapshot,
+            request,
+            accessible.end_lisp(),
+            current,
+            rows.at(last_idx),
+        ) {
+            return motion;
+        }
+        return RowMotion::AccessibleBoundary(MeasuredMotion {
+            target: accessible.end_lisp(),
+            moved: last_idx as i64 - current_idx as i64,
+        });
+    }
+    // A backward request past the measured rows still has to resolve the
+    // first row as a landing. An after-string at BEGV cannot add movement.
+    let mut target_idx = target_idx.max(0) as usize;
+    if request.rows < 0 && request.origin < accessible.end_lisp() {
+        // Inserted-only rows at the origin have no new buffer landing.
+        while rows[target_idx].end_source == DisplayRowEndSource::OverlayAfterString
+            && rows[target_idx].start_buffer_pos == Some(request.origin)
+            && rows[target_idx].end_buffer_pos == Some(request.origin)
+        {
+            let Some(previous_idx) = target_idx.checked_sub(1) else {
+                // A retained viewport can start in the after-string and omit
+                // the source row. Measure from an earlier position in that case.
+                if request.origin > accessible.start_lisp() {
+                    return RowMotion::NeedsMoreRows;
+                }
+                return RowMotion::AccessibleBoundary(MeasuredMotion {
+                    target: request.origin,
+                    moved: 0,
+                });
+            };
+            target_idx = previous_idx;
+        }
+    }
+    if request.rows > 0 {
+        while target_idx + 1 < rows.len()
+            && rows[target_idx].end_source.is_overlay_string()
+            && rows[target_idx].end_buffer_pos != Some(accessible.end_lisp())
+        {
+            target_idx += 1;
+        }
+        if rows[target_idx].end_source.is_overlay_string()
+            && rows[target_idx].end_buffer_pos != Some(accessible.end_lisp())
+        {
+            return RowMotion::NeedsMoreRows;
+        }
+    }
+    if request.rows >= 0 && target_idx > 0 {
+        let previous = rows.at(target_idx - 1);
+        if previous.end_source.is_display_string()
+            && previous.end_buffer_pos == rows[target_idx].start_buffer_pos
+        {
+            let anchor = previous.end_buffer_pos.expect("source row");
+            let (after_idx, after_pos) =
+                match stop_after_source_anchor(snapshot, &rows, target_idx, anchor) {
+                    StopAfterAnchor::Found(idx, pos) => (idx, pos),
+                    StopAfterAnchor::NeedsMoreRows => return RowMotion::NeedsMoreRows,
+                    StopAfterAnchor::NeedsPoints => return RowMotion::NeedsPoints,
+                };
+            target_idx = after_idx;
+            source_floor = Some((after_idx, after_pos));
+        }
+    }
+    let moved = if request.rows == 0 {
+        0
+    } else {
+        target_idx as i64 - current_idx as i64
+    };
+    if request.goal_column.is_some() && !snapshot.content_kind.has_points() {
+        let Some(viewport_anchor) = rows.first().and_then(|r| r.start_buffer_pos) else {
+            return RowMotion::NeedsPoints;
+        };
+        let target_row = rows.at(target_idx);
+        let Some(target_start) = target_row.start_buffer_pos else {
+            return RowMotion::NeedsPoints;
+        };
+        let first_y = rows[0].y;
+        return RowMotion::NeedsGoalColumnRow {
+            target: paging::TargetRowIdentity::from_row(
+                target_row,
+                target_start,
+                target_row.y - first_y,
+            ),
+            viewport_anchor,
+            target_row_index: target_idx,
+            moved,
+            source_floor: source_floor.and_then(|(idx, pos)| (idx == target_idx).then_some(pos)),
+        };
+    }
+    let Some(mut target) =
+        snapshot_target_pos_on_row(snapshot, rows.at(target_idx), request.goal_column, wrap)
+    else {
+        return RowMotion::NeedsMoreRows;
+    };
+    if let Some((row_idx, source_pos)) = source_floor
+        && row_idx == target_idx
+    {
+        // A goal column inside pushed text cannot move point back into the
+        // replacement after the vertical walk has left it.
+        target = target.max(source_pos);
+    }
+    let motion = MeasuredMotion { target, moved };
+    if before_first_row {
+        RowMotion::AccessibleBoundary(motion)
+    } else {
+        RowMotion::Complete(motion)
+    }
+}
+
+/// Resolve per-character goal-column stops for a single target row already
+/// identified in a fresh `RowGeometryOnly` carried snapshot, avoiding a full
+/// offscreen backtrack to the start of a long wrapped line.
+#[allow(clippy::too_many_arguments)]
+fn resolve_goal_column_on_target_row(
+    eval: &mut Context,
+    frame_id: FrameId,
+    window_id: WindowId,
+    request: MotionRequest,
+    target: paging::TargetRowIdentity,
+    viewport_anchor: LispCharPos1,
+    target_row_index: usize,
+    expected_line_number_cols: i64,
+    accessible: AccessibleCharRange,
+    wrap: LineWrap,
+    moved: i64,
+    source_floor: Option<LispCharPos1>,
+) -> Result<Option<MeasuredMotion>, Flow> {
+    use std::num::NonZeroUsize;
+
+    let (clean, line_start) = {
+        let Some(buffer) = eval.edit.buffers.get(request.buffer) else {
+            return Ok(None);
+        };
+        let clean = paging::is_clean_line_boundary(buffer, target.start_buffer_pos, accessible);
+        let line_start = if clean {
+            target.start_buffer_pos
+        } else {
+            measurement::backtrack(buffer, target.start_buffer_pos, 0)
+        };
+        (clean, line_start)
+    };
+
+    let finish = |snap: &WindowDisplaySnapshot,
+                  row: &DisplayRowSnapshot|
+     -> Option<MeasuredMotion> {
+        if !snap.content_kind.has_points() || snap.line_number_cols != expected_line_number_cols {
+            return None;
+        }
+        let mut pos = snapshot_target_pos_on_row(snap, row, request.goal_column, wrap)?;
+        if let Some(floor) = source_floor {
+            pos = pos.max(floor);
+        }
+        Some(MeasuredMotion { target: pos, moved })
+    };
+
+    // Fast path 1: clean line boundary -> 1-row query with points.
+    if clean {
+        if let Some(snap) = measurement::query(
+            eval,
+            frame_id,
+            window_id,
+            request.buffer,
+            target.start_buffer_pos,
+            NonZeroUsize::new(1).expect("nonzero"),
+        )? {
+            let rows = snapshot_text_rows(&snap);
+            let mut matches = rows.iter().filter(|r| target.matches_exact(r));
+            if let Some(first_match) = matches.next()
+                && matches.next().is_none()
+                && let Some(motion) = finish(&snap, first_match)
+            {
+                return Ok(Some(motion));
+            }
+        }
+    }
+
+    // Fast path 2: wrapped continuation or overlay row -> bounded `RowsUntil`
+    // starting at `line_start.max(viewport_anchor)` (never backtracking above
+    // the viewport on a long wrapped line).
+    let anchor = if !clean && line_start >= viewport_anchor {
+        line_start
+    } else {
+        viewport_anchor
+    };
+    let row_budget = NonZeroUsize::new(target_row_index.saturating_add(4).max(4)).expect("nonzero");
+    if let Some(snap) = measurement::query_rows_until(
+        eval,
+        frame_id,
+        window_id,
+        request.buffer,
+        anchor,
+        row_budget,
+        target.start_buffer_pos,
+    )? {
+        let rows = snapshot_text_rows(&snap);
+        let matched = if anchor == viewport_anchor {
+            let first_y = rows.first().map_or(0, |r| r.y);
+            rows.iter()
+                .find(|r| target.matches_exact(r) && r.y - first_y == target.relative_top)
+                .or_else(|| {
+                    let mut m = rows.iter().filter(|r| target.matches_exact(r));
+                    m.next().filter(|_| m.next().is_none())
+                })
+        } else {
+            let mut m = rows.iter().filter(|r| target.matches_exact(r));
+            m.next().filter(|_| m.next().is_none())
+        };
+        if let Some(row) = matched
+            && let Some(motion) = finish(&snap, row)
+        {
+            return Ok(Some(motion));
+        }
+    }
+
+    Ok(None)
+}
+
+#[cfg(test)]
+#[path = "tests/motion_test.rs"]
+mod tests;

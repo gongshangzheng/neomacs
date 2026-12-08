@@ -1,0 +1,124 @@
+use crate::display_origin::DisplayOrigin;
+use crate::display_row::face_state::stable_face_id_for_resolved;
+use crate::display_source_resolver::same_resolved_face;
+use crate::frame_face_arena::FrameFaceAttempt;
+use crate::neovm_bridge::{FaceResolver, ResolvedFace};
+use neomacs_display_protocol::face::BasicFaceId;
+use neomacs_display_protocol::types::FaceId;
+
+/// The realized default face owned by one buffer window.
+///
+/// GNU resolves `DEFAULT_FACE_ID` through the displayed buffer before body
+/// production (`init_iterator`, xdisp.c), then uses that same realized face for
+/// the explicit TTY line tail (`extend_face_to_end_of_line`).  Keeping the
+/// canonical and remapped identities as variants prevents later decoration
+/// code from silently substituting frame face 0 for a window-local remap.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EffectiveWindowDefaultFace {
+    kind: EffectiveWindowDefaultFaceKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum EffectiveWindowDefaultFaceKind {
+    FrameDefault { face: ResolvedFace },
+    BufferRemapped { face_id: FaceId, face: ResolvedFace },
+}
+
+impl EffectiveWindowDefaultFace {
+    pub(crate) fn resolve(
+        face_resolver: &FaceResolver,
+        resolved: &ResolvedFace,
+        face_ids: &mut FrameFaceAttempt,
+    ) -> Self {
+        let kind = if same_resolved_face(resolved, face_resolver.default_face()) {
+            EffectiveWindowDefaultFaceKind::FrameDefault {
+                face: resolved.clone(),
+            }
+        } else {
+            EffectiveWindowDefaultFaceKind::BufferRemapped {
+                face_id: stable_face_id_for_resolved(face_ids, resolved),
+                face: resolved.clone(),
+            }
+        };
+        Self { kind }
+    }
+
+    pub(crate) const fn face_id(&self) -> FaceId {
+        match &self.kind {
+            EffectiveWindowDefaultFaceKind::FrameDefault { .. } => {
+                FaceId::new(BasicFaceId::Default as u32)
+            }
+            EffectiveWindowDefaultFaceKind::BufferRemapped { face_id, .. } => *face_id,
+        }
+    }
+
+    pub(crate) fn face(&self) -> &ResolvedFace {
+        match &self.kind {
+            EffectiveWindowDefaultFaceKind::FrameDefault { face }
+            | EffectiveWindowDefaultFaceKind::BufferRemapped { face, .. } => face,
+        }
+    }
+}
+
+/// GNU keeps separate active/inactive tab-line sources (dispextern.h:1617-1633)
+/// while the renderer's older protocol has only one canonical TabLine slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, strum::IntoStaticStr)]
+pub(crate) enum TabLineFaceRole {
+    #[strum(serialize = "tab-line-active")]
+    Active,
+    #[strum(serialize = "tab-line-inactive")]
+    Inactive,
+}
+
+impl From<bool> for TabLineFaceRole {
+    fn from(active: bool) -> Self {
+        if active { Self::Active } else { Self::Inactive }
+    }
+}
+
+impl TabLineFaceRole {
+    pub(crate) fn name(self) -> &'static str {
+        self.into()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BaseFacePolicy {
+    BufferFaceIncludingOverlays,
+    OverlayStringAtAnchor,
+    DisplayPropertyUnderlyingFace,
+    /// A window-owned basic face whose effective definition can be replaced
+    /// buffer-locally through `face-remapping-alist`.
+    BufferRemappedBasicFace(BasicFaceId),
+    /// A frame-owned basic face with no associated buffer remapping context.
+    FrameBasicFace(BasicFaceId),
+}
+
+impl From<DisplayOrigin> for BaseFacePolicy {
+    fn from(origin: DisplayOrigin) -> Self {
+        match origin {
+            DisplayOrigin::BufferText { .. } => Self::BufferFaceIncludingOverlays,
+            DisplayOrigin::OverlayString { .. } => Self::OverlayStringAtAnchor,
+            DisplayOrigin::DisplayPropertyString { .. } => Self::DisplayPropertyUnderlyingFace,
+            DisplayOrigin::LinePrefix { .. } | DisplayOrigin::WrapPrefix { .. } => {
+                Self::BufferRemappedBasicFace(BasicFaceId::Default)
+            }
+            DisplayOrigin::ModeLine { selected } => Self::BufferRemappedBasicFace(if selected {
+                BasicFaceId::ModeLineActive
+            } else {
+                BasicFaceId::ModeLineInactive
+            }),
+            DisplayOrigin::HeaderLine { selected } => Self::BufferRemappedBasicFace(if selected {
+                BasicFaceId::HeaderLineActive
+            } else {
+                BasicFaceId::HeaderLineInactive
+            }),
+            DisplayOrigin::TabLine => Self::BufferRemappedBasicFace(BasicFaceId::TabLine),
+            DisplayOrigin::TabBar => Self::FrameBasicFace(BasicFaceId::TabBar),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "display_face_policy/tests/display_face_policy_test.rs"]
+mod tests;

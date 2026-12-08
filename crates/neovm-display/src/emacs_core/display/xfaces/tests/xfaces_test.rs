@@ -1,0 +1,729 @@
+use super::*;
+
+// --- FaceColorResolver::realize (spec -> realized color bridge) ---
+
+#[test]
+fn realize_standard_named_and_hex_specs() {
+    crate::test_utils::init_test_tracing();
+    use crate::face::{Color, SpecifiedColor};
+    let r = FaceColorResolver::Standard;
+    assert_eq!(
+        r.realize(&SpecifiedColor::parse("red")),
+        Some(Color::rgb(255, 0, 0))
+    );
+    assert_eq!(
+        r.realize(&SpecifiedColor::parse("#abc")),
+        Some(Color::rgb(170, 187, 204))
+    );
+    assert_eq!(r.realize(&SpecifiedColor::parse("no-such-color")), None);
+    assert_eq!(
+        r.realize(&SpecifiedColor::Rgb(9, 8, 7)),
+        Some(Color::rgb(9, 8, 7))
+    );
+}
+
+#[test]
+fn realize_unspecified_and_frame_default_specs_stay_unrealized() {
+    crate::test_utils::init_test_tracing();
+    use crate::face::SpecifiedColor;
+    // GNU realize_tty_face maps unspecified-fg/-bg to the frame defaults at
+    // realization; in neomacs the frame default substitution happens earlier
+    // (realize_default_lisp_face_for_frame rewrites the default face vector),
+    // so at this boundary the specs realize to None and downstream frame
+    // defaults apply — identical to the pre-split string behavior where
+    // "unspecified-fg" failed the name lookup.
+    for spec in [
+        SpecifiedColor::Unspecified,
+        SpecifiedColor::FrameForeground,
+        SpecifiedColor::FrameBackground,
+    ] {
+        assert_eq!(FaceColorResolver::Standard.realize(&spec), None);
+        assert_eq!(
+            FaceColorResolver::TtyPalette(&TtyColorMap::default()).realize(&spec),
+            None
+        );
+    }
+}
+
+#[test]
+fn realize_tty_palette_wins_over_standard_parse() {
+    crate::test_utils::init_test_tracing();
+    use crate::face::{Color, SpecifiedColor};
+    let mut palette = TtyColorMap::default();
+    // xterm registers "white" as 229,229,229 — the palette must beat rgb.txt.
+    palette.insert("white".to_owned(), Color::rgb(229, 229, 229));
+    // A tty without 24-bit color approximates hex through the palette too
+    // (GNU tty-color-desc -> tty-color-approximate), keyed by the exact
+    // lface string.
+    palette.insert("#ff0000".to_owned(), Color::rgb(205, 0, 0));
+    let r = FaceColorResolver::TtyPalette(&palette);
+    assert_eq!(
+        r.realize(&SpecifiedColor::parse("white")),
+        Some(Color::rgb(229, 229, 229))
+    );
+    assert_eq!(
+        r.realize(&SpecifiedColor::parse("#ff0000")),
+        Some(Color::rgb(205, 0, 0))
+    );
+    // Not in the palette: fall back to the standard parse, GNU's
+    // failed-tty_lookup_color fallback.
+    assert_eq!(
+        r.realize(&SpecifiedColor::parse("gold")),
+        Some(Color::rgb(255, 215, 0))
+    );
+    assert_eq!(r.realize(&SpecifiedColor::parse("no-such-color")), None);
+}
+
+#[test]
+fn lisp_value_to_face_attr_realizes_at_the_boundary() {
+    crate::test_utils::init_test_tracing();
+    use crate::face::{Color, FaceAttrValue};
+    let mut palette = TtyColorMap::default();
+    palette.insert("white".to_owned(), Color::rgb(229, 229, 229));
+    let tty = FaceColorResolver::TtyPalette(&palette);
+
+    // fg/bg/distant-fg and underline colors realize through the stated
+    // frame-class policy (GNU map_tty_color covers exactly fg, bg, and
+    // underline).
+    let expect_color = |got: Option<FaceAttrValue>, want: Color| match got {
+        Some(FaceAttrValue::SpecifiedColor {
+            specification,
+            realized,
+        }) => {
+            assert_eq!(specification, crate::face::SpecifiedColor::parse("white"));
+            assert_eq!(realized, Some(want));
+        }
+        Some(FaceAttrValue::Color(color)) => assert_eq!(color, want),
+        other => panic!("expected color, got {other:?}"),
+    };
+    for attr in [
+        LFaceAttr::Foreground,
+        LFaceAttr::Background,
+        LFaceAttr::DistantForeground,
+    ] {
+        expect_color(
+            lisp_value_to_face_attr_resolved(attr, Value::string("white"), tty),
+            Color::rgb(229, 229, 229),
+        );
+    }
+    match lisp_value_to_face_attr_resolved(LFaceAttr::Underline, Value::string("white"), tty) {
+        Some(FaceAttrValue::SpecifiedUnderline { underline, color }) => {
+            assert_eq!(color, Some(crate::face::SpecifiedColor::parse("white")));
+            assert_eq!(underline.color, Some(Color::rgb(229, 229, 229)));
+        }
+        other => panic!("expected underline, got {other:?}"),
+    }
+    // Overline/strike-through/box color shorthands are NOT tty-mapped in
+    // GNU; they keep the context-free standard parse.
+    for attr in [LFaceAttr::Overline, LFaceAttr::StrikeThrough] {
+        expect_color(
+            lisp_value_to_face_attr_resolved(attr, Value::string("white"), tty),
+            Color::rgb(255, 255, 255),
+        );
+    }
+    match lisp_value_to_face_attr_resolved(LFaceAttr::Box, Value::string("white"), tty) {
+        Some(FaceAttrValue::Box(b)) => assert_eq!(b.color, Some(Color::rgb(255, 255, 255))),
+        other => panic!("expected box, got {other:?}"),
+    }
+    // Frame-default tokens retain their source without painting a color at
+    // this boundary; the frame-specific realization applies them later.
+    for (attr, token, resolver) in [
+        (LFaceAttr::Foreground, "unspecified-fg", tty),
+        (
+            LFaceAttr::Background,
+            "unspecified-bg",
+            FaceColorResolver::Standard,
+        ),
+    ] {
+        match lisp_value_to_face_attr_resolved(attr, Value::string(token), resolver) {
+            Some(FaceAttrValue::SpecifiedColor {
+                specification,
+                realized,
+            }) => {
+                assert_eq!(specification, crate::face::SpecifiedColor::parse(token));
+                assert_eq!(realized, None);
+            }
+            other => panic!("expected retained frame-default source, got {other:?}"),
+        }
+    }
+}
+
+/// GNU color slots hold a string or one of the three static sentinels.
+/// `map_tty_color` maps only `STRINGP` (`src/xfaces.c:6620-6648`). A symbol
+/// is not a color, including a fresh symbol whose name is `unspecified`
+/// or `red`. The static `Qunspecified` stays `FaceAttrValue::Unspecified`.
+#[test]
+fn uninterned_symbol_named_unspecified_is_not_a_color() {
+    crate::test_utils::init_test_tracing();
+    use crate::face::{Color, FaceAttrValue};
+
+    let seed = Value::from_sym_id(WellKnown::Unspecified.id());
+    let fresh = Value::from_sym_id(neovm_value::intern::make_uninterned_symbol("unspecified"));
+    let red_symbol = Value::from_sym_id(neovm_value::intern::make_uninterned_symbol("red"));
+    assert_ne!(fresh.bits(), seed.bits());
+    assert_eq!(fresh.as_bare_symbol_name(), Some("unspecified"));
+    assert_eq!(red_symbol.as_bare_symbol_name(), Some("red"));
+
+    let resolver = FaceColorResolver::Standard;
+    for attr in [
+        LFaceAttr::Foreground,
+        LFaceAttr::Background,
+        LFaceAttr::DistantForeground,
+    ] {
+        assert!(
+            matches!(
+                lisp_value_to_face_attr_resolved(attr, seed, resolver),
+                Some(FaceAttrValue::Unspecified)
+            ),
+            "{attr:?} static unspecified"
+        );
+        match lisp_value_to_face_attr_resolved(attr, Value::string("red"), resolver) {
+            Some(FaceAttrValue::SpecifiedColor { realized, .. }) => {
+                assert_eq!(realized, Some(Color::rgb(255, 0, 0)));
+            }
+            other => panic!("{attr:?} string red must stay a color, got {other:?}"),
+        }
+        let got = lisp_value_to_face_attr_resolved(attr, fresh, resolver);
+        assert!(
+            got.is_none(),
+            "{attr:?} fresh symbol named unspecified is not a color, got {got:?}"
+        );
+        let named = lisp_value_to_face_attr_resolved(attr, red_symbol, resolver);
+        assert!(
+            named.is_none(),
+            "{attr:?} symbol named red is not a color, got {named:?}"
+        );
+        for sentinel in [
+            Value::from_sym_id(WellKnown::KeywordIgnoreDefface.id()),
+            Value::from_sym_id(WellKnown::Reset.id()),
+        ] {
+            let got = lisp_value_to_face_attr_resolved(attr, sentinel, resolver);
+            assert!(
+                got.is_none(),
+                "{attr:?} ignore/reset is not a color name, got {got:?}"
+            );
+        }
+    }
+
+    // GNU box :color is STRINGP only (src/xfaces.c:6453-6461).
+    let box_symbol = Value::list(vec![Value::keyword(":color"), red_symbol]);
+    match lisp_value_to_face_attr_resolved(LFaceAttr::Box, box_symbol, resolver) {
+        Some(FaceAttrValue::Box(border)) => assert!(
+            border.color.is_none(),
+            "symbol :color painted {:?}",
+            border.color
+        ),
+        other => panic!("expected box, got {other:?}"),
+    }
+    let box_string = Value::list(vec![Value::keyword(":color"), Value::string("red")]);
+    match lisp_value_to_face_attr_resolved(LFaceAttr::Box, box_string, resolver) {
+        Some(FaceAttrValue::Box(border)) => {
+            assert_eq!(border.color, Some(Color::rgb(255, 0, 0)));
+        }
+        other => panic!("string box color must stay, got {other:?}"),
+    }
+}
+
+#[test]
+fn underline_position_t_preserves_gnu_descent_line_semantics() {
+    crate::test_utils::init_test_tracing();
+    use crate::face::{FaceAttrValue, UnderlinePosition};
+
+    let underline = Value::list(vec![
+        Value::keyword(":color"),
+        Value::string("white"),
+        Value::keyword(":position"),
+        Value::T,
+    ]);
+
+    match lisp_value_to_face_attr_resolved(
+        LFaceAttr::Underline,
+        underline,
+        FaceColorResolver::Standard,
+    ) {
+        Some(FaceAttrValue::SpecifiedUnderline { underline, color }) => {
+            assert_eq!(color, Some(crate::face::SpecifiedColor::parse("white")));
+            assert_eq!(
+                underline.color,
+                Some(crate::face::Color::rgb(255, 255, 255))
+            );
+            assert_eq!(
+                underline.position,
+                UnderlinePosition::DescentLine { pixels_above: 0 },
+                "GNU :position t places the underline on the descent line"
+            );
+        }
+        other => panic!("expected underline, got {other:?}"),
+    }
+}
+
+/// The palette entry a TTY frame realizes to carries the INDEX
+/// `tty-color-desc` returned, and it survives realization -- that number is
+/// GNU's whole realized colour on a terminal (`map_tty_color` stores it in
+/// `face->foreground`, src/xfaces.c:6640-6648) and the only thing
+/// `turn_on_face` writes (src/term.c:2093-2117).
+///
+/// The two rows are read out of GNU 31.0.90 on a real pty with COLORTERM unset
+/// and TERM=xterm-256color:
+///
+/// ```text
+/// (tty-color-desc "white")   => ("white" 7 58853 58853 58853)
+/// (tty-color-desc "#afafaf") => ("color-145" 145 44975 44975 44975)
+/// ```
+#[test]
+fn realized_tty_colour_keeps_the_index_tty_color_desc_returned() {
+    crate::test_utils::init_test_tracing();
+    use crate::face::{Color, SpecifiedColor};
+    use neomacs_display_protocol::TerminalColor;
+    let mut palette = TtyColorMap::default();
+    palette.insert(
+        "white".to_owned(),
+        Color::rgb(229, 229, 229).with_terminal(TerminalColor::Indexed(7)),
+    );
+    palette.insert(
+        "#afafaf".to_owned(),
+        Color::rgb(175, 175, 175).with_terminal(TerminalColor::Indexed(145)),
+    );
+    let r = FaceColorResolver::TtyPalette(&palette);
+    assert_eq!(
+        r.realize(&SpecifiedColor::parse("white"))
+            .and_then(|c| c.terminal),
+        Some(TerminalColor::Indexed(7))
+    );
+    assert_eq!(
+        r.realize(&SpecifiedColor::parse("#afafaf"))
+            .and_then(|c| c.terminal),
+        Some(TerminalColor::Indexed(145))
+    );
+    // A name the palette could not resolve keeps the context-free parse and
+    // therefore has NO terminal colour: GNU leaves the pixel at
+    // FACE_TTY_DEFAULT_COLOR there, and `face_tty_specified_color`
+    // (src/dispextern.h:1933-1936) makes `turn_on_face` emit nothing rather
+    // than a colour nobody computed.
+    assert_eq!(
+        r.realize(&SpecifiedColor::parse("gold"))
+            .and_then(|c| c.terminal),
+        None
+    );
+    // A GUI frame realizes the same spec with no terminal colour at all.
+    assert_eq!(
+        FaceColorResolver::Standard
+            .realize(&SpecifiedColor::parse("white"))
+            .and_then(|c| c.terminal),
+        None
+    );
+}
+
+/// Two colours that LOOK the same but write different bytes are different
+/// realized colours, so a face cache keyed by colour cannot serve one for the
+/// other.
+#[test]
+fn a_realized_colour_is_not_equal_to_the_same_rgb_without_its_index() {
+    crate::test_utils::init_test_tracing();
+    use crate::face::Color;
+    use neomacs_display_protocol::TerminalColor;
+    let plain = Color::rgb(255, 0, 0);
+    assert_ne!(plain, plain.with_terminal(TerminalColor::Indexed(9)));
+    assert_ne!(
+        plain.with_terminal(TerminalColor::Indexed(1)),
+        plain.with_terminal(TerminalColor::Indexed(9))
+    );
+}
+
+#[test]
+fn register_bootstrap_vars_matches_gnu_defaults() {
+    crate::test_utils::init_test_tracing();
+    let mut obarray = Obarray::new();
+    register_bootstrap_vars(&mut obarray);
+
+    assert_eq!(
+        obarray.symbol_value_copied("face-default-stipple"),
+        Some(Value::string("gray3"))
+    );
+    assert_eq!(
+        obarray.symbol_value_copied("face-near-same-color-threshold"),
+        Some(Value::fixnum(30_000))
+    );
+    assert_eq!(
+        obarray.symbol_value_copied("face-font-lax-matched-attributes"),
+        Some(Value::T)
+    );
+
+    let table = obarray
+        .symbol_value_copied("face--new-frame-defaults")
+        .expect("face--new-frame-defaults");
+    if !table.is_hash_table() {
+        panic!("face--new-frame-defaults must be a hash table");
+    };
+    let test = table.as_hash_table().unwrap().test;
+    assert_eq!(test, HashTableTest::Eq);
+}
+
+#[test]
+fn frame_face_hash_table_eval_has_initialized_default_face() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
+    let out = builtin_frame_face_hash_table(&mut eval, vec![Value::NIL])
+        .expect("live frame face hash table");
+    if !out.is_hash_table() {
+        panic!("expected hash table");
+    };
+    let default = lookup_frame_face_hash_entry(out, Value::symbol("default"))
+        .expect("selected frame should have a default Lisp face vector");
+    assert!(default.is_vector());
+}
+
+#[test]
+fn frame_face_hash_table_eval_returns_stable_frame_owned_table() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
+    let first =
+        builtin_frame_face_hash_table(&mut eval, vec![Value::NIL]).expect("first face hash table");
+    let second =
+        builtin_frame_face_hash_table(&mut eval, vec![Value::NIL]).expect("second face hash table");
+    assert_eq!(first, second);
+}
+
+#[test]
+fn ensure_startup_compat_variables_backfills_missing_xfaces_state() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
+    // GNU protects these forwarded built-ins from makunbound (data.c:
+    // 1799-1808). A normal nil assignment to the object-forwarded table
+    // reaches the repair branch without detaching any built-in value cell.
+    eval.set_variable("face--new-frame-defaults", Value::NIL);
+    assert_eq!(
+        eval.obarray()
+            .symbol_value_copied("face--new-frame-defaults"),
+        Some(Value::NIL)
+    );
+
+    ensure_startup_compat_variables(&mut eval);
+
+    assert_eq!(
+        eval.obarray().symbol_value_copied("face-default-stipple"),
+        Some(Value::string("gray3"))
+    );
+    let table = eval
+        .obarray()
+        .symbol_value_copied("face--new-frame-defaults")
+        .expect("face hash table backfilled");
+    if !table.is_hash_table() {
+        panic!("face--new-frame-defaults must be a hash table");
+    };
+    let has_seeded_faces = {
+        let hash_table = table.as_hash_table().unwrap();
+        hash_table
+            .data
+            .contains_key(&HashKey::Symbol(neovm_value::intern::intern("default")))
+            && hash_table
+                .data
+                .contains_key(&HashKey::Symbol(neovm_value::intern::intern("mode-line")))
+    };
+    assert!(
+        has_seeded_faces,
+        "face--new-frame-defaults should be preseeded with GNU face entries"
+    );
+}
+
+#[test]
+fn ensure_startup_compat_variables_reseeds_existing_face_defaults_table() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
+    let table = Value::hash_table(HashTableTest::Eq);
+    eval.set_variable("face--new-frame-defaults", table);
+
+    ensure_startup_compat_variables(&mut eval);
+
+    let table = eval
+        .obarray()
+        .symbol_value_copied("face--new-frame-defaults")
+        .expect("face hash table should stay bound");
+    let hash_table = table
+        .as_hash_table()
+        .expect("face--new-frame-defaults must remain a hash table");
+    assert!(
+        hash_table
+            .data
+            .contains_key(&HashKey::Symbol(neovm_value::intern::intern("mode-line",))),
+        "existing face--new-frame-defaults tables must be reseeded after dump load"
+    );
+}
+
+#[test]
+fn box_line_width_cons_pair_preserves_gnu_horizontal_line_width() {
+    crate::test_utils::init_test_tracing();
+    use crate::face::{BoxStyle, FaceAttrValue};
+
+    let resolver = FaceColorResolver::Standard;
+
+    // Exact GNU `help-key-binding` spec (lisp/faces.el:3060):
+    // `:box (:line-width (-1 . -1) :color "grey80")`
+    // GNU `xfaces.c:6444-6446` reads `XCAR` as vertical width and `XCDR` as
+    // horizontal width (`box_horizontal_line_width`), which controls vertical
+    // row expansion in `IT_APPLY_FACE_BOX` (`xdisp.c:33569`).
+    let help_key_binding = Value::list(vec![
+        Value::keyword(":line-width"),
+        Value::cons(Value::fixnum(-1), Value::fixnum(-1)),
+        Value::keyword(":color"),
+        Value::string("grey80"),
+    ]);
+    match lisp_value_to_face_attr_resolved(LFaceAttr::Box, help_key_binding, resolver) {
+        Some(FaceAttrValue::Box(border)) => {
+            assert_eq!(
+                border.width, -1,
+                "(-1 . -1) horizontal width must be -1, not defaulted to +1"
+            );
+            assert_eq!(border.vertical_width, -1);
+            assert!(border.color.is_some());
+        }
+        other => panic!("expected box for help-key-binding spec, got {other:?}"),
+    }
+
+    // Asymmetric `(VWIDTH . HWIDTH)` (e.g. `wid-edit.el` `(1 . -1)`, `icons.el` `(3 . -1)`):
+    // `car` is `box_vertical_line_width` and `cdr` is `box_horizontal_line_width`.
+    let asymmetric_inside = Value::list(vec![
+        Value::keyword(":line-width"),
+        Value::cons(Value::fixnum(3), Value::fixnum(-1)),
+        Value::keyword(":style"),
+        Value::symbol("flat-button"),
+    ]);
+    match lisp_value_to_face_attr_resolved(LFaceAttr::Box, asymmetric_inside, resolver) {
+        Some(FaceAttrValue::Box(border)) => {
+            assert_eq!(border.vertical_width, 3);
+            assert_eq!(border.width, -1);
+            assert_eq!(border.style, BoxStyle::Flat);
+        }
+        other => panic!("expected box for asymmetric inside pair, got {other:?}"),
+    }
+
+    let asymmetric_outside = Value::list(vec![
+        Value::keyword(":line-width"),
+        Value::cons(Value::fixnum(2), Value::fixnum(3)),
+    ]);
+    match lisp_value_to_face_attr_resolved(LFaceAttr::Box, asymmetric_outside, resolver) {
+        Some(FaceAttrValue::Box(border)) => {
+            assert_eq!(border.vertical_width, 2);
+            assert_eq!(border.width, 3);
+        }
+        other => panic!("expected box for asymmetric outside pair, got {other:?}"),
+    }
+
+    // Integer `:line-width N` sets `vertical = abs(N)`, `horizontal = N` (`xfaces.c:6449-6450`).
+    let neg_integer = Value::list(vec![Value::keyword(":line-width"), Value::fixnum(-2)]);
+    match lisp_value_to_face_attr_resolved(LFaceAttr::Box, neg_integer, resolver) {
+        Some(FaceAttrValue::Box(border)) => {
+            assert_eq!(border.vertical_width, 2);
+            assert_eq!(border.width, -2);
+        }
+        other => panic!("expected box for negative integer width, got {other:?}"),
+    }
+
+    let pos_integer = Value::list(vec![Value::keyword(":line-width"), Value::fixnum(2)]);
+    match lisp_value_to_face_attr_resolved(LFaceAttr::Box, pos_integer, resolver) {
+        Some(FaceAttrValue::Box(border)) => {
+            assert_eq!(border.vertical_width, 2);
+            assert_eq!(border.width, 2);
+        }
+        other => panic!("expected box for positive integer width, got {other:?}"),
+    }
+
+    // Direct `(VWIDTH . HWIDTH)` cons as the `:box` value (`xfaces.c:6410-6418`).
+    let direct_pair = Value::cons(Value::fixnum(2), Value::fixnum(-3));
+    match lisp_value_to_face_attr_resolved(LFaceAttr::Box, direct_pair, resolver) {
+        Some(FaceAttrValue::Box(border)) => {
+            assert_eq!(border.vertical_width, 2);
+            assert_eq!(border.width, -3);
+            assert_eq!(border.style, BoxStyle::Simple);
+            assert!(border.color.is_none());
+        }
+        other => panic!("expected box for direct (V . H) pair, got {other:?}"),
+    }
+}
+
+#[test]
+fn lisp_value_to_face_attr_box_matches_gnu_nil_zero_invalid_and_improper_plist() {
+    crate::test_utils::init_test_tracing();
+    use crate::face::{BoxBorder, BoxStyle, Face, FaceAttrValue, FaceDecoration};
+
+    let resolver = FaceColorResolver::Standard;
+
+    // Explicit `:box nil` on a named face must become `Bool(false)` so
+    // `Face::set_attribute` sets `FaceDecoration::Disabled` and overrides a
+    // boxed parent face instead of staying `Unspecified`.
+    let nil_attr = lisp_value_to_face_attr_resolved(LFaceAttr::Box, Value::NIL, resolver);
+    assert!(
+        matches!(nil_attr, Some(FaceAttrValue::Bool(false))),
+        "expected Some(FaceAttrValue::Bool(false)) for :box nil, got {nil_attr:?}"
+    );
+    let mut parent = Face::new("boxed-parent");
+    parent.set_attribute(
+        LFaceAttr::Box,
+        FaceAttrValue::Box(BoxBorder::uniform(None, 4, BoxStyle::Simple)),
+    );
+    let mut child = Face::new("child-no-box");
+    child.set_attribute(
+        LFaceAttr::Box,
+        nil_attr.expect(":box nil must produce Bool(false)"),
+    );
+    assert_eq!(parent.merge(&child).box_border, FaceDecoration::Disabled);
+
+    // Invalid `:box` values (`0`, floats, unknown symbols, vectors) must return
+    // `None` rather than fabricating a zero-width or 1 px box.
+    for invalid in [
+        Value::fixnum(0),
+        Value::make_float(1.5),
+        Value::symbol("bogus"),
+        Value::vector(vec![Value::fixnum(1)]),
+    ] {
+        let got = lisp_value_to_face_attr_resolved(LFaceAttr::Box, invalid, resolver);
+        assert!(
+            got.is_none(),
+            "invalid :box {invalid:?} must not fabricate a box, got {got:?}"
+        );
+    }
+
+    // Improper plist parses its valid prefix identically to `parse_box_value`
+    // and GNU `realize_gui_face` (`src/xfaces.c:6430-6478`).
+    let improper = Value::cons(
+        Value::keyword(":line-width"),
+        Value::cons(Value::fixnum(4), Value::symbol("bogus")),
+    );
+    match lisp_value_to_face_attr_resolved(LFaceAttr::Box, improper, resolver) {
+        Some(FaceAttrValue::Box(border)) => {
+            assert_eq!(border, BoxBorder::uniform(None, 4, BoxStyle::Simple));
+        }
+        other => panic!("expected Box(4) for improper plist, got {other:?}"),
+    }
+}
+
+#[test]
+fn ensure_startup_compat_variables_rehydrates_alternative_font_family_alist() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
+    // Clear the process-global table to simulate a freshly started process
+    // that has just loaded a pdump image containing `face-font-family-alternatives`.
+    let _ = builtin_internal_set_alternative_font_family_alist(&mut eval, vec![Value::NIL])
+        .expect("clear alternative families");
+    assert_eq!(
+        crate::emacs_core::font::capture_alternative_font_families("Monospace Serif")
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec!["Monospace Serif"],
+    );
+
+    eval.set_variable(
+        "face-font-family-alternatives",
+        Value::list(vec![Value::list(vec![
+            Value::string("Monospace Serif"),
+            Value::string("Courier 10 Pitch"),
+            Value::string("FreeMono"),
+        ])]),
+    );
+
+    ensure_startup_compat_variables(&mut eval);
+
+    assert_eq!(
+        crate::emacs_core::font::capture_alternative_font_families("Monospace Serif")
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec!["Monospace Serif", "Courier 10 Pitch", "FreeMono"],
+        "pdump startup must rehydrate process-global alternative font families from face-font-family-alternatives"
+    );
+}
+
+#[test]
+fn ensure_startup_compat_variables_preserves_restored_created_faces_and_ids() {
+    crate::test_utils::init_test_tracing();
+    clear_font_cache_state();
+    let mut eval = neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
+    let custom_face = "neo-672-dumped-custom-face";
+    restore_created_faces_from_table(&[custom_face.to_owned()]);
+    ensure_dynamic_face_id(custom_face);
+    let (id_before, next_before) = FACE_ATTR_STATE.with(|slot| {
+        let state = slot.borrow();
+        (
+            state
+                .created_face_ids
+                .get(&face_symbol_id(custom_face))
+                .copied()
+                .expect("dynamic face id assigned"),
+            state.next_created_face_id,
+        )
+    });
+    assert!(is_created_lisp_face(custom_face));
+
+    eval.set_variable(
+        "face-font-family-alternatives",
+        Value::list(vec![Value::list(vec![
+            Value::string("Monospace Serif"),
+            Value::string("FreeMono"),
+        ])]),
+    );
+    eval.set_variable(
+        "face-font-registry-alternatives",
+        Value::list(vec![Value::list(vec![
+            Value::string("gb2312.1980"),
+            Value::string("gb2312.80&gb8565.88"),
+        ])]),
+    );
+
+    ensure_startup_compat_variables(&mut eval);
+
+    assert!(
+        is_created_lisp_face(custom_face),
+        "ensure_startup_compat_variables must not wipe restored created_lisp_faces"
+    );
+    let (id_after, next_after) = FACE_ATTR_STATE.with(|slot| {
+        let state = slot.borrow();
+        (
+            state
+                .created_face_ids
+                .get(&face_symbol_id(custom_face))
+                .copied(),
+            state.next_created_face_id,
+        )
+    });
+    assert_eq!(
+        id_after,
+        Some(id_before),
+        "restored created_face_ids must survive startup rehydration"
+    );
+    assert_eq!(
+        next_after, next_before,
+        "next_created_face_id must not reset and collide with stamped face ids"
+    );
+
+    // Calling the Lisp builtins directly at runtime must also preserve Lisp face definitions.
+    let _ = builtin_internal_set_alternative_font_family_alist(
+        &mut eval,
+        vec![Value::list(vec![Value::list(vec![
+            Value::string("Monospace Serif"),
+            Value::string("FreeMono"),
+        ])])],
+    )
+    .expect("family alist builtin");
+    let _ =
+        builtin_internal_set_alternative_font_registry_alist(vec![Value::list(vec![Value::list(
+            vec![Value::string("iso8859-1"), Value::string("iso10646-1")],
+        )])])
+        .expect("registry alist builtin");
+    assert!(
+        is_created_lisp_face(custom_face),
+        "internal-set-alternative-font-*-alist must not wipe Lisp face definitions"
+    );
+    let (id_after_builtin, next_after_builtin) = FACE_ATTR_STATE.with(|slot| {
+        let state = slot.borrow();
+        (
+            state
+                .created_face_ids
+                .get(&face_symbol_id(custom_face))
+                .copied(),
+            state.next_created_face_id,
+        )
+    });
+    assert_eq!(id_after_builtin, Some(id_before));
+    assert_eq!(next_after_builtin, next_before);
+}

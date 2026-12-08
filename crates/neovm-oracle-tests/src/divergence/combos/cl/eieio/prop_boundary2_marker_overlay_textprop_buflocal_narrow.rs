@@ -1,0 +1,392 @@
+//! Combo: char-property-boundary scanning (round 2) + EIEIO state tracking +
+//! overlays + markers + textprop + buflocal + narrow + undo.
+//! Tests property boundary scanning with EIEIO objects recording transitions,
+//! overlay stacking effects, undo impact on boundaries, and multi-property scans.
+
+use crate::common::assert_oracle_parity;
+use crate::common::return_if_neovm_enable_oracle_proptest_not_set;
+
+#[test]
+fn combo_eieio_pb2_forward_scan() {
+    return_if_neovm_enable_oracle_proptest_not_set!();
+
+    let expect = expect_test::expect![[r#""ERR (void-function defmethod)""#]];
+    crate::common::assert_oracle_parity_expect(
+        r#"(progn
+  (defclass bsc2 ()
+    ((buf-name :initarg :buf :accessor b2-buf :initform "")
+     (bounds :initarg :bounds :accessor b2-bounds :initform nil)
+     (prop :initarg :prop :accessor b2-prop :initform 'face)
+     (log :initarg :log :accessor b2-log :initform nil)))
+  (defmethod b2-scan ((s bsc2) start limit)
+    (with-current-buffer (b2-buf s)
+      (let ((pos start)
+            (prop (b2-prop s))
+            (found nil)
+            (count 0))
+        (while (and pos (< pos limit) (< count 20))
+          (let ((next (next-single-char-property-change pos prop nil limit)))
+            (when (and next (< next limit))
+              (push next found)
+              (setq count (1+ count)))
+            (setq pos (or next limit))))
+        (push (format "scan:%d-%d:%d" start limit (length found)) (b2-log s))
+        (setq found (reverse found))
+        (setf (b2-bounds s) found)
+        found)))
+  (let* ((buf (generate-new-buffer "pb2_1"))
+         (s (bsc2 :buf (buffer-name buf) :bounds nil :prop 'zone :log nil))
+         (results nil))
+    (with-current-buffer buf
+      (insert "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH")
+      (put-text-property 1 5 'zone 'a)
+      (put-text-property 6 10 'zone 'b)
+      (put-text-property 11 15 'zone 'c)
+      (put-text-property 16 20 'zone 'd)
+      (put-text-property 21 25 'zone 'e)
+      (put-text-property 26 30 'zone 'f)
+      (put-text-property 31 35 'zone 'g)
+      (put-text-property 36 40 'zone 'h)
+      (setq-local my-b2-log nil)
+      (let* ((ov (make-overlay 6 30))
+             (_ (overlay-put ov 'zone 'overlay-zone))
+             (_ (overlay-put ov 'priority 5))
+             (m (set-marker (make-marker) 15)))
+        (setq buffer-undo-list nil)
+        (undo-boundary)
+        (push (list "scan1" (b2-scan s 1 40) (marker-position m)) results)
+        (goto-char 8)
+        (insert "XXX")
+        (setq my-b2-log (cons "ins@8" my-b2-log))
+        (push (list "scan2" (b2-scan s 1 50) (marker-position m)) results)
+        (save-restriction
+          (narrow-to-region 5 40)
+          (push (list "narrow" (b2-scan s 5 40) (point-min) (point-max)
+                      (marker-position m)) results))
+        (setq results (reverse results))
+        (goto-char (point-max))
+        (insert (format " | results=%S" results))
+        (set-marker m 3)
+        (list (buffer-substring-no-properties 1 (point-max))
+              (b2-bounds s) (b2-log s)
+              (marker-position m)
+              (overlay-start ov) (overlay-end ov)
+              my-b2-log)))
+    (kill-buffer buf)))"#,
+        expect,
+    );
+}
+
+#[test]
+fn combo_eieio_pb2_backward_scan() {
+    return_if_neovm_enable_oracle_proptest_not_set!();
+
+    let expect = expect_test::expect![[r#""ERR (void-function defmethod)""#]];
+    crate::common::assert_oracle_parity_expect(
+        r#"(progn
+  (defclass rsc2 ()
+    ((buf-name :initarg :buf :accessor r2-buf :initform "")
+     (trans :initarg :trans :accessor r2-trans :initform nil)
+     (log :initarg :log :accessor r2-log :initform nil)))
+  (defmethod r2-scan-back ((s rsc2) start end prop)
+    (with-current-buffer (r2-buf s)
+      (let ((pos end)
+            (found nil)
+            (count 0))
+        (while (and pos (> pos start) (< count 20))
+          (let ((prev (previous-single-char-property-change pos prop nil start)))
+            (when (and prev (> prev start))
+              (push prev found)
+              (setq count (1+ count)))
+            (setq pos (or prev start))))
+        (push (format "rev:%d-%d:%d" start end (length found)) (r2-log s))
+        found)))
+  (let* ((buf (generate-new-buffer "pb2_2"))
+         (s (rsc2 :buf (buffer-name buf) :trans nil :log nil))
+         (results nil))
+    (with-current-buffer buf
+      (insert "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH-IIII-JJJJ")
+      (put-text-property 1 5 'layer 1)
+      (put-text-property 6 10 'layer 2)
+      (put-text-property 11 15 'layer 3)
+      (put-text-property 16 20 'layer 4)
+      (put-text-property 21 25 'layer 5)
+      (put-text-property 26 30 'layer 6)
+      (put-text-property 31 35 'layer 7)
+      (put-text-property 36 40 'layer 8)
+      (put-text-property 41 45 'layer 9)
+      (put-text-property 46 50 'layer 10)
+      (setq-local my-r2-log nil)
+      (let* ((ov (make-overlay 6 40))
+             (_ (overlay-put ov 'face 'bold))
+             (_ (overlay-put ov 'priority 5))
+             (m (set-marker (make-marker) 20)))
+        (setq buffer-undo-list nil)
+        (undo-boundary)
+        (push (list "rev1" (r2-scan-back s 1 50 'layer) (marker-position m)) results)
+        (goto-char 12)
+        (insert "XXX")
+        (setq my-r2-log (cons "ins@12" my-r2-log))
+        (push (list "rev2" (r2-scan-back s 1 55 'layer) (marker-position m)) results)
+        (put-text-property 8 12 'layer 99)
+        (push (list "rev3" (r2-scan-back s 1 55 'layer) (marker-position m)) results)
+        (save-restriction
+          (narrow-to-region 5 48)
+          (push (list "narrow" (r2-scan-back s 5 48 'layer) (point-min) (point-max)
+                      (marker-position m)) results))
+        (setq results (reverse results))
+        (goto-char (point-max))
+        (insert (format " | results=%S" results))
+        (set-marker m 3)
+        (list (buffer-substring-no-properties 1 (point-max))
+              (r2-trans s) (r2-log s)
+              (marker-position m)
+              (overlay-start ov) (overlay-end ov)
+              my-r2-log)))
+    (kill-buffer buf)))"#,
+        expect,
+    );
+}
+
+#[test]
+fn combo_eieio_pb2_overlay_stack() {
+    return_if_neovm_enable_oracle_proptest_not_set!();
+
+    let expect = expect_test::expect![[r#""ERR (void-function defmethod)""#]];
+    crate::common::assert_oracle_parity_expect(
+        r#"(progn
+  (defclass pm2 ()
+    ((buf-name :initarg :buf :accessor p2-buf :initform "")
+     (segs :initarg :segs :accessor p2-segs :initform nil)
+     (log :initarg :log :accessor p2-log :initform nil)))
+  (defmethod p2-map ((m pm2) prop start end)
+    (with-current-buffer (p2-buf m)
+      (let ((segments nil)
+            (pos start)
+            (count 0))
+        (while (and pos (< pos end) (< count 30))
+          (let* ((next (next-single-char-property-change pos prop nil end))
+                 (val (get-char-property pos prop))
+                 (seg (list pos next val)))
+            (push seg segments)
+            (setq count (1+ count))
+            (setq pos next)))
+        (setq segments (reverse segments))
+        (setf (p2-segs m) segments)
+        (push (format "map:%d-%d:%d" start end (length segments)) (p2-log m))
+        segments)))
+  (let* ((buf (generate-new-buffer "pb2_3"))
+         (m (pm2 :buf (buffer-name buf) :segs nil :log nil))
+         (results nil))
+    (with-current-buffer buf
+      (insert "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH")
+      (put-text-property 1 5 'zone 'a)
+      (put-text-property 6 10 'zone 'b)
+      (put-text-property 11 15 'zone 'c)
+      (put-text-property 16 20 'zone 'd)
+      (put-text-property 21 25 'zone 'e)
+      (put-text-property 26 30 'zone 'f)
+      (put-text-property 31 35 'zone 'g)
+      (put-text-property 36 40 'zone 'h)
+      (setq-local my-p2-log nil)
+      (let* ((ov1 (make-overlay 6 15))
+             (ov2 (make-overlay 16 25))
+             (ov3 (make-overlay 26 35))
+             (_ (overlay-put ov1 'zone 'ov1))
+             (_ (overlay-put ov1 'priority 10))
+             (_ (overlay-put ov2 'zone 'ov2))
+             (_ (overlay-put ov2 'priority 10))
+             (_ (overlay-put ov3 'zone 'ov3))
+             (_ (overlay-put ov3 'priority 10))
+             (mk (set-marker (make-marker) 15)))
+        (setq buffer-undo-list nil)
+        (undo-boundary)
+        (push (list "segs1" (length (p2-map m 'zone 1 40)) (marker-position mk)) results)
+        (goto-char 8)
+        (insert "XXX")
+        (setq my-p2-log (cons "ins@8" my-p2-log))
+        (push (list "segs2" (length (p2-map m 'zone 1 50)) (marker-position mk)) results)
+        (delete-overlay ov2)
+        (push (list "segs3" (length (p2-map m 'zone 1 50)) (marker-position mk)) results)
+        (save-restriction
+          (narrow-to-region 5 45)
+          (push (list "narrow" (length (p2-map m 'zone 5 45)) (point-min) (point-max)
+                      (marker-position mk)) results))
+        (setq results (reverse results))
+        (goto-char (point-max))
+        (insert (format " | results=%S" results))
+        (set-marker mk 3)
+        (list (buffer-substring-no-properties 1 (point-max))
+              (length (p2-segs m))
+              (p2-log m)
+              (marker-position mk)
+              (overlay-start ov1) (overlay-end ov1)
+              (overlay-start ov3) (overlay-end ov3)
+              my-p2-log)))
+    (kill-buffer buf)))"#,
+        expect,
+    );
+}
+
+#[test]
+fn combo_eieio_pb2_undo_boundaries() {
+    return_if_neovm_enable_oracle_proptest_not_set!();
+
+    let expect = expect_test::expect![[r#""ERR (void-function defmethod)""#]];
+    crate::common::assert_oracle_parity_expect(
+        r#"(progn
+  (defclass usc2 ()
+    ((buf-name :initarg :buf :accessor u2-buf :initform "")
+     (snaps :initarg :snaps :accessor u2-snaps :initform nil)
+     (log :initarg :log :accessor u2-log :initform nil)))
+  (defmethod u2-capture ((s usc2) prop label)
+    (with-current-buffer (u2-buf s)
+      (let ((pos 1)
+            (end (point-max))
+            (bounds nil)
+            (count 0))
+        (while (and pos (< pos end) (< count 30))
+          (let ((next (next-single-char-property-change pos prop nil end)))
+            (when next
+              (push (list pos (get-char-property pos prop)) bounds))
+            (setq count (1+ count))
+            (setq pos next)))
+        (let ((snap (list label (reverse bounds) (length bounds))))
+          (push snap (u2-snaps s))
+          (push (format "cap:%s:%d" label (length bounds)) (u2-log s))
+          snap))))
+  (let* ((buf (generate-new-buffer "pb2_4"))
+         (s (usc2 :buf (buffer-name buf) :snaps nil :log nil))
+         (results nil))
+    (with-current-buffer buf
+      (insert "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH")
+      (put-text-property 1 5 'face 'bold)
+      (put-text-property 6 10 'face 'italic)
+      (put-text-property 11 15 'face 'underline)
+      (put-text-property 16 20 'face 'default)
+      (put-text-property 21 25 'face 'shadow)
+      (put-text-property 26 30 'face 'highlight)
+      (put-text-property 31 35 'face 'success)
+      (put-text-property 36 40 'face 'warning)
+      (setq-local my-u2-log nil)
+      (let* ((ov (make-overlay 6 30))
+             (_ (overlay-put ov 'face 'bold))
+             (_ (overlay-put ov 'priority 5))
+             (m (set-marker (make-marker) 15)))
+        (setq buffer-undo-list nil)
+        (undo-boundary)
+        (u2-capture s 'face "init")
+        (push (list "init" (car (u2-snaps s)) (marker-position m)) results)
+        (goto-char 8)
+        (insert "XXX")
+        (setq my-u2-log (cons "ins@8" my-u2-log))
+        (put-text-property 9 12 'face 'error)
+        (u2-capture s 'face "edit")
+        (push (list "edit" (car (u2-snaps s)) (marker-position m)) results)
+        (undo-boundary)
+        (undo-more 1)
+        (u2-capture s 'face "undo1")
+        (push (list "undo1" (car (u2-snaps s)) (marker-position m)) results)
+        (undo-more 1)
+        (u2-capture s 'face "undo2")
+        (push (list "undo2" (car (u2-snaps s)) (marker-position m)) results)
+        (setq results (reverse results))
+        (goto-char (point-max))
+        (insert (format " | results=%S" results))
+        (set-marker m 3)
+        (list (buffer-substring-no-properties 1 (point-max))
+              (length (u2-snaps s))
+              (u2-log s)
+              (marker-position m)
+              (overlay-start ov) (overlay-end ov)
+              my-u2-log)))
+    (kill-buffer buf)))"#,
+        expect,
+    );
+}
+
+#[test]
+fn combo_eieio_pb2_multi_prop() {
+    return_if_neovm_enable_oracle_proptest_not_set!();
+
+    let expect = expect_test::expect![[r#""ERR (void-function defmethod)""#]];
+    crate::common::assert_oracle_parity_expect(
+        r#"(progn
+  (defclass mps2 ()
+    ((buf-name :initarg :buf :accessor m2-buf :initform "")
+     (results :initarg :results :accessor m2-results :initform nil)
+     (log :initarg :log :accessor m2-log :initform nil)))
+  (defmethod m2-scan ((s mps2) prop label)
+    (with-current-buffer (m2-buf s)
+      (let ((pos 1)
+            (end (point-max))
+            (trans nil)
+            (count 0))
+        (while (and pos (< pos end) (< count 30))
+          (let ((next (next-single-char-property-change pos prop nil end))
+                (val (get-char-property pos prop)))
+            (when val (push (list pos val) trans))
+            (setq count (1+ count))
+            (setq pos next)))
+        (let ((result (list label prop (reverse trans))))
+          (push result (m2-results s))
+          (push (format "scan:%S:%d" prop (length trans)) (m2-log s))
+          result))))
+  (let* ((buf (generate-new-buffer "pb2_5"))
+         (s (mps2 :buf (buffer-name buf) :results nil :log nil))
+         (results nil))
+    (with-current-buffer buf
+      (insert "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH-IIII-JJJJ")
+      (put-text-property 1 5 'face 'bold)
+      (put-text-property 6 10 'face 'italic)
+      (put-text-property 11 15 'face 'underline)
+      (put-text-property 16 20 'face 'default)
+      (put-text-property 21 25 'face 'shadow)
+      (put-text-property 26 30 'face 'highlight)
+      (put-text-property 31 35 'face 'success)
+      (put-text-property 36 40 'face 'warning)
+      (put-text-property 41 45 'face 'error)
+      (put-text-property 46 50 'face 'match)
+      (put-text-property 1 5 'zone 'a)
+      (put-text-property 11 15 'zone 'b)
+      (put-text-property 21 25 'zone 'c)
+      (put-text-property 31 35 'zone 'd)
+      (put-text-property 41 45 'zone 'e)
+      (setq-local my-m2-log nil)
+      (let* ((ov (make-overlay 6 40))
+             (_ (overlay-put ov 'face 'bold))
+             (_ (overlay-put ov 'priority 5))
+             (m (set-marker (make-marker) 20)))
+        (setq buffer-undo-list nil)
+        (undo-boundary)
+        (m2-scan s 'face "face-init")
+        (m2-scan s 'zone "zone-init")
+        (push (list "init" (m2-results s) (marker-position m)) results)
+        (goto-char 8)
+        (insert "XXX")
+        (setq my-m2-log (cons "ins@8" my-m2-log))
+        (put-text-property 9 12 'zone 'inserted)
+        (setf (m2-results s) nil)
+        (m2-scan s 'face "face-edit")
+        (m2-scan s 'zone "zone-edit")
+        (push (list "edit" (m2-results s) (marker-position m)) results)
+        (save-restriction
+          (narrow-to-region 5 48)
+          (setf (m2-results s) nil)
+          (m2-scan s 'face "face-narrow")
+          (m2-scan s 'zone "zone-narrow")
+          (push (list "narrow" (m2-results s) (point-min) (point-max)
+                      (marker-position m)) results))
+        (setq results (reverse results))
+        (goto-char (point-max))
+        (insert (format " | results=%S" results))
+        (set-marker m 3)
+        (list (buffer-substring-no-properties 1 (point-max))
+              (m2-results s) (m2-log s)
+              (marker-position m)
+              (overlay-start ov) (overlay-end ov)
+              my-m2-log)))
+    (kill-buffer buf)))"#,
+        expect,
+    );
+}

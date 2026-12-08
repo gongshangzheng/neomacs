@@ -1,0 +1,880 @@
+//! Platform font backend trait (render-boundary design §7).
+//!
+//! [`crate::font::resolver::FontResolver`] owns GNU-compatible fontset policy
+//! and entity scoring. This module is the deliberately smaller platform half:
+//! resolve native generic aliases, enumerate concrete candidates, report
+//! coverage/spacing/metrics, and preserve an exact identity.
+
+use neomacs_display_protocol::font::{
+    FontBackendKind, FontFileAsset, FontMemoryAsset, FontOutlineAsset, ResolvedFontIdentity,
+};
+use neomacs_display_protocol::geometry::DeviceScale;
+use neovm_core::face::{FontSlant, FontWidth};
+use std::fmt::{Display, Formatter};
+#[cfg(any(target_os = "macos", windows))]
+use std::path::Path;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(any(target_os = "macos", windows, test))]
+mod native_asset_cache;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(target_os = "linux")]
+pub use linux::FontconfigBackend;
+#[cfg(target_os = "macos")]
+pub use macos::CoreTextBackend;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::CoreTextFaceCache;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use macos::{ProcessFontRegistration, exact_coretext_face_opens};
+#[cfg(windows)]
+pub use windows::DirectWriteBackend;
+#[cfg(windows)]
+pub(crate) use windows::DirectWriteFaceCache;
+#[cfg(all(test, windows))]
+pub(crate) use windows::exact_directwrite_face_opens;
+
+/// A non-empty platform font-family name.
+///
+/// Native APIs are allowed to return missing or empty metadata.  Keeping that
+/// state out of the shared resolver means every family that crosses the
+/// platform boundary is immediately usable by Lisp and by candidate lookup.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct FontFamilyName(String);
+
+impl FontFamilyName {
+    pub fn new(name: impl Into<String>) -> Option<Self> {
+        let name = name.into();
+        let name = name.trim();
+        (!name.is_empty()).then(|| Self(name.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for FontFamilyName {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Display for FontFamilyName {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+/// Native design-unit metrics transported with an exact candidate.
+///
+/// The platform backend attaches these only after shared policy selects the
+/// winner, avoiding per-candidate metric work and avoiding a FreeType reopen of
+/// a CoreText/DirectWrite selection. Values are scaled to the layout pixel size
+/// at the layout boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlatformFontDesignMetrics {
+    pub units_per_em: u32,
+    pub ascent: i32,
+    pub descent: i32,
+    pub line_gap: i32,
+    pub max_advance: i32,
+    pub space_advance: i32,
+    pub average_advance: i32,
+}
+
+impl PlatformFontDesignMetrics {
+    pub fn at_pixel_size(self, pixel_size: f32) -> Option<crate::font::probe::FontPxMetrics> {
+        if self.units_per_em == 0 || !pixel_size.is_finite() || pixel_size <= 0.0 {
+            return None;
+        }
+        let scale = pixel_size / self.units_per_em as f32;
+        let scaled = |value: i32| (value as f32 * scale).round() as i32;
+        let ascent = scaled(self.ascent).max(0);
+        let descent = scaled(self.descent).max(0);
+        let line_gap = scaled(self.line_gap).max(0);
+        Some(crate::font::probe::FontPxMetrics {
+            pixel_size: pixel_size.round().max(1.0) as u32,
+            height: (ascent + descent + line_gap).max(1),
+            ascent,
+            descent,
+            max_width: scaled(self.max_advance).max(0),
+            space_width: scaled(self.space_advance).max(0),
+            average_width: scaled(self.average_advance).max(0),
+        })
+    }
+}
+
+/// Selector metadata for one exact native font.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlatformFontMetadata {
+    pub foundry: Option<String>,
+    pub family: String,
+    pub weight: Option<u16>,
+    pub slant: FontSlant,
+    pub width: Option<FontWidth>,
+    /// GNU/Fontconfig spacing code: proportional=0, dual=90, mono=100,
+    /// charcell=110.
+    pub spacing: Option<i32>,
+    pub design_metrics: Option<PlatformFontDesignMetrics>,
+    pub size: PlatformFontSize,
+}
+
+/// Size capability of one platform-discovered font entity.
+///
+/// `Unknown` is intentionally not treated as scalable. A backend uses it only
+/// when its native catalog cannot classify the face and the target's legacy
+/// materializer must inspect the exact file before GNU size scoring.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlatformFontSize {
+    Scalable,
+    Fixed {
+        device_ppem_26_6: u32,
+    },
+    #[default]
+    Unknown,
+}
+
+impl PlatformFontSize {
+    pub const fn selected_device_ppem_26_6(self) -> Option<u32> {
+        match self {
+            Self::Fixed { device_ppem_26_6 } => Some(device_ppem_26_6),
+            Self::Scalable | Self::Unknown => None,
+        }
+    }
+
+    pub const fn is_fixed(self) -> bool {
+        matches!(self, Self::Fixed { .. })
+    }
+}
+
+impl PlatformFontMetadata {
+    pub fn fixed_spacing_policy(&self) -> neomacs_display_protocol::font::FixedFontSpacing {
+        match self.spacing {
+            Some(100..) => {
+                neomacs_display_protocol::font::FixedFontSpacing::MonospaceOrCharacterCell
+            }
+            _ => neomacs_display_protocol::font::FixedFontSpacing::ProportionalOrDual,
+        }
+    }
+
+    pub fn width_class(&self) -> u16 {
+        match self.width.unwrap_or(FontWidth::Normal) {
+            FontWidth::UltraCondensed => 1,
+            FontWidth::ExtraCondensed => 2,
+            FontWidth::Condensed => 3,
+            FontWidth::SemiCondensed => 4,
+            FontWidth::Normal => 5,
+            FontWidth::SemiExpanded => 6,
+            FontWidth::Expanded => 7,
+            FontWidth::ExtraExpanded => 8,
+            FontWidth::UltraExpanded => 9,
+        }
+    }
+}
+
+/// How a catalog candidate can be materialized after shared policy chooses it.
+///
+/// `Native` is deliberately not a renderer asset. The owning backend must
+/// turn it into immutable bytes during `finalize_match`; only
+/// [`PlatformFontMatch`] can leave the resolver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlatformFontCandidateLocator {
+    File(FontFileAsset),
+    Native,
+}
+
+impl PlatformFontCandidateLocator {
+    pub fn file(&self) -> Option<&FontFileAsset> {
+        match self {
+            Self::File(asset) => Some(asset),
+            Self::Native => None,
+        }
+    }
+}
+
+/// One exact candidate discovered by a platform backend, before expensive
+/// native asset materialization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlatformFontCandidate {
+    pub identity: ResolvedFontIdentity,
+    pub locator: PlatformFontCandidateLocator,
+    pub metadata: PlatformFontMetadata,
+}
+
+impl PlatformFontCandidate {
+    pub fn file_path(&self) -> Option<&str> {
+        match &self.locator {
+            PlatformFontCandidateLocator::File(asset) => Some(asset.path()),
+            PlatformFontCandidateLocator::Native => None,
+        }
+    }
+
+    pub fn family(&self) -> &str {
+        &self.metadata.family
+    }
+
+    pub fn weight(&self) -> Option<u16> {
+        self.metadata.weight
+    }
+
+    pub fn slant(&self) -> FontSlant {
+        self.metadata.slant
+    }
+
+    pub fn into_file_match(self) -> Option<PlatformFontMatch> {
+        let PlatformFontCandidateLocator::File(asset) = self.locator else {
+            return None;
+        };
+        if FontFileAsset::from_identity(&self.identity).as_ref() != Some(&asset) {
+            return None;
+        }
+        Some(PlatformFontMatch {
+            identity: self.identity,
+            asset: FontOutlineAsset::File(asset),
+            metadata: self.metadata,
+        })
+    }
+
+    /// Finalize a native-only catalog candidate with immutable outline bytes.
+    /// The stable key is checked here so a backend cannot accidentally attach
+    /// bytes from one native face to another candidate's identity.
+    pub fn into_memory_match(self, asset: FontMemoryAsset) -> Option<PlatformFontMatch> {
+        if !matches!(self.locator, PlatformFontCandidateLocator::Native)
+            || self.identity.file_path.is_some()
+            || asset.key() != self.identity.stable_key
+            || asset.face_index() != self.identity.file_face_index()
+        {
+            return None;
+        }
+        Some(PlatformFontMatch {
+            identity: self.identity,
+            asset: FontOutlineAsset::Memory(asset),
+            metadata: self.metadata,
+        })
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    fn from_platform_file(
+        backend: FontBackendKind,
+        file: &Path,
+        face_index: u32,
+        postscript_name: Option<String>,
+        variation_coords: Vec<neomacs_display_protocol::font::FontVariationCoord>,
+        metadata: PlatformFontMetadata,
+    ) -> Option<Self> {
+        let file = file.to_str()?;
+        Some(Self {
+            identity: ResolvedFontIdentity::from_platform_file_with_variations(
+                backend,
+                file,
+                face_index,
+                postscript_name,
+                variation_coords,
+            ),
+            locator: PlatformFontCandidateLocator::File(FontFileAsset::new(file, face_index)?),
+            metadata,
+        })
+    }
+}
+
+/// One exact, replayable match produced after platform finalization.
+///
+/// This is deliberately deeper than a file path: collection and variable-font
+/// named instances can share a file while representing different drawable
+/// fonts. Layout consumes this complete answer and transports its identity to
+/// the renderer; neither layer reconstructs selection from family attributes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlatformFontMatch {
+    pub identity: ResolvedFontIdentity,
+    pub asset: FontOutlineAsset,
+    pub metadata: PlatformFontMetadata,
+}
+
+impl PlatformFontMatch {
+    pub fn file_path(&self) -> Option<&str> {
+        self.asset.file().map(FontFileAsset::path)
+    }
+
+    pub fn family(&self) -> &str {
+        &self.metadata.family
+    }
+
+    pub fn weight(&self) -> Option<u16> {
+        self.metadata.weight
+    }
+
+    pub fn slant(&self) -> FontSlant {
+        self.metadata.slant
+    }
+
+    pub fn pixel_metrics(&self, pixel_size: f32) -> Option<crate::font::probe::FontPxMetrics> {
+        self.metadata
+            .design_metrics
+            .and_then(|metrics| metrics.at_pixel_size(pixel_size))
+    }
+}
+
+/// Text direction needed by native fallback APIs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextDirection {
+    LeftToRight,
+    RightToLeft,
+}
+
+/// Requested realization size carried through native candidate selection.
+/// The bit-preserving fields make it safe in resolver cache keys; the derived
+/// device ppem is the domain GNU scores fixed-size entities in.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct FontSelectionSize {
+    layout_px_bits: u32,
+    device_scale_bits: u32,
+    device_px_26_6: u32,
+}
+
+impl FontSelectionSize {
+    pub fn new(layout_px: f32, device_scale: DeviceScale) -> Self {
+        let layout_px = if layout_px.is_finite() && layout_px > 0.0 {
+            layout_px
+        } else {
+            1.0
+        };
+        let device_px = layout_px * device_scale.get();
+        Self {
+            layout_px_bits: layout_px.to_bits(),
+            device_scale_bits: device_scale.get().to_bits(),
+            device_px_26_6: (device_px * 64.0).round().clamp(1.0, u32::MAX as f32) as u32,
+        }
+    }
+
+    pub const fn device_px_26_6(self) -> u32 {
+        self.device_px_26_6
+    }
+
+    /// Nearest whole device-pixel size used by GNU's Cairo/FreeType font
+    /// realization.  Keep this conversion on the typed selection size so a
+    /// logical font size can never accidentally enter a device-metric probe.
+    pub const fn rounded_device_px(self) -> u32 {
+        let rounded = self.device_px_26_6.saturating_add(32) / 64;
+        if rounded == 0 { 1 } else { rounded }
+    }
+}
+
+impl TextDirection {
+    pub fn for_char(ch: char) -> Self {
+        use crate::bidi::BidiClass;
+        match crate::bidi::bidi_class(ch) {
+            BidiClass::R | BidiClass::AL | BidiClass::RLE | BidiClass::RLO | BidiClass::RLI => {
+                Self::RightToLeft
+            }
+            _ => Self::LeftToRight,
+        }
+    }
+}
+
+/// Discovery request passed from shared policy to one native backend.
+#[derive(Clone, Debug)]
+pub struct FontCandidateQuery {
+    pub scope: FontCandidateScope,
+    pub required: RequiredFontCoverage,
+    pub charset_ranges: Vec<(u32, u32)>,
+    pub languages: Vec<String>,
+    pub requested_weight: u16,
+    pub requested_slant: FontSlant,
+    pub requested_width: FontWidth,
+    pub direction: TextDirection,
+}
+
+impl FontCandidateQuery {
+    /// Whether one native candidate satisfies every GNU coverage constraint.
+    ///
+    /// Keeping this traversal in shared code prevents platform adapters from
+    /// silently interpreting a registry/repertory range as "any character".
+    /// Invalid Unicode scalar values are rejected instead of being passed to
+    /// a native API with platform-dependent behavior.
+    pub fn coverage_is_satisfied_by(&self, mut supports: impl FnMut(u32) -> bool) -> bool {
+        if !self.required.chars().all(|ch| supports(u32::from(ch))) {
+            return false;
+        }
+        self.charset_ranges.iter().all(|&(first, second)| {
+            let from = first.min(second);
+            let to = first.max(second);
+            (from..=to).all(|codepoint| char::from_u32(codepoint).is_some() && supports(codepoint))
+        })
+    }
+
+    /// Whether a catalog's supported-language list satisfies this query.
+    /// Multiple GNU language hints are alternatives, matching the union used
+    /// by the Fontconfig adapter.
+    pub fn languages_are_satisfied_by(&self, mut supports: impl FnMut(&str) -> bool) -> bool {
+        self.languages.is_empty() || self.languages.iter().any(|language| supports(language))
+    }
+}
+
+/// Required text coverage for native catalog enumeration.
+///
+/// `Text` is non-empty by construction. Keeping it distinct from `Character`
+/// lets native fallback APIs receive a whole grapheme/composition range while
+/// Linux can retain its optimized one-character Fontconfig query.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RequiredFontCoverage {
+    #[default]
+    Any,
+    Character(char),
+    Text(RequiredFontText),
+}
+
+impl RequiredFontCoverage {
+    pub fn for_text(text: impl Into<String>) -> Option<Self> {
+        RequiredFontText::new(text).map(Self::Text)
+    }
+
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Any => None,
+            Self::Character(_) => None,
+            Self::Text(text) => Some(text.as_str()),
+        }
+    }
+
+    pub fn single_char(&self) -> Option<char> {
+        match self {
+            Self::Character(ch) => Some(*ch),
+            Self::Any | Self::Text(_) => None,
+        }
+    }
+
+    pub fn chars(&self) -> impl Iterator<Item = char> + '_ {
+        let text = match self {
+            Self::Any => None,
+            Self::Character(ch) => Some(RequiredChars::Character(Some(*ch))),
+            Self::Text(text) => Some(RequiredChars::Text(text.as_str().chars())),
+        };
+        text.into_iter().flatten()
+    }
+}
+
+enum RequiredChars<'a> {
+    Character(Option<char>),
+    Text(std::str::Chars<'a>),
+}
+
+impl Iterator for RequiredChars<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Character(ch) => ch.take(),
+            Self::Text(chars) => chars.next(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequiredFontText(String);
+
+impl RequiredFontText {
+    pub fn new(text: impl Into<String>) -> Option<Self> {
+        let text = text.into();
+        (!text.is_empty()).then_some(Self(text))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Which native candidate population one query addresses.
+///
+/// `All` and `NativeFallback` were previously both encoded as `family: None`.
+/// Keeping them distinct makes every backend implement GNU `list-fonts`
+/// enumeration separately from per-character platform fallback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FontCandidateScope {
+    Family(FontFamilyName),
+    All,
+    NativeFallback { base_family: FontFamilyName },
+}
+
+impl FontCandidateScope {
+    pub fn queried_family(&self) -> Option<&str> {
+        match self {
+            Self::Family(family) => Some(family.as_str()),
+            Self::All | Self::NativeFallback { .. } => None,
+        }
+    }
+}
+
+/// One raw candidate plus attributes used exclusively by shared scoring.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontCandidate {
+    pub matched: PlatformFontCandidate,
+}
+
+/// A driver-selected entity must not pass through the list operation's
+/// style filters again. Backends using shared selection provide candidates
+/// instead, preserving their platform-specific enumeration policy.
+// Built and consumed once per layout attempt on the frame hot path; boxing
+// the large variant would add a heap allocation per attempt.
+#[allow(clippy::large_enum_variant)]
+pub enum FontDriverMatch {
+    Native(Option<FontCandidate>),
+    Enumerated(Vec<FontCandidate>),
+}
+
+pub trait FontBackend: Send {
+    #[cfg(test)]
+    fn test_catalog(&self) -> crate::font::metrics::test_catalog::TestFontCatalogSource {
+        crate::font::metrics::test_catalog::TestFontCatalogSource::System
+    }
+
+    #[cfg(test)]
+    fn test_foundry_for_file(&self, file: &str) -> Option<String> {
+        match self.test_catalog() {
+            crate::font::metrics::test_catalog::TestFontCatalogSource::System => {
+                #[cfg(target_os = "linux")]
+                return crate::font::fontconfig::foundry_for_file(file);
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = file;
+                    None
+                }
+            }
+            crate::font::metrics::test_catalog::TestFontCatalogSource::Fixture(catalog) => {
+                catalog.foundry_for_file(file)
+            }
+        }
+    }
+
+    /// Native render policy uses the same catalog authority as selection.
+    /// Only an unavailable provider permits another authority to supply policy.
+    #[cfg(target_os = "linux")]
+    fn render_policy(
+        &self,
+        file: &str,
+        selector: u32,
+        size: f32,
+        weight: Option<f32>,
+    ) -> neomacs_font_materializer::fontconfig::PolicyLookup {
+        use neomacs_font_materializer::fontconfig::{FontconfigContext, PolicyLookup};
+        #[cfg(test)]
+        if let crate::font::metrics::test_catalog::TestFontCatalogSource::Fixture(catalog) =
+            self.test_catalog()
+        {
+            return catalog.render_policy(file, selector, size, weight);
+        }
+        match FontconfigContext::system() {
+            Some(context) => context.policy_for_file_with_weight(
+                std::path::Path::new(file),
+                selector,
+                size,
+                weight,
+            ),
+            None => PolicyLookup::Unavailable,
+        }
+    }
+
+    fn match_font_spec(&self, query: &FontCandidateQuery) -> FontDriverMatch {
+        FontDriverMatch::Enumerated(self.list_candidates(query))
+    }
+
+    /// Native platform implementation represented by this adapter.
+    fn kind(&self) -> FontBackendKind;
+
+    /// Enumerate the font families visible to this platform adapter.
+    ///
+    /// This is GNU's `font_driver::list_family` operation.  It is deliberately
+    /// required rather than defaulted: a new platform backend must implement
+    /// the public `font-family-list` contract before it can compile.
+    fn list_families(&self) -> Vec<FontFamilyName>;
+
+    /// Resolve a generic family alias ("monospace", "sans-serif", …) to the
+    /// concrete family the platform would pick. Concrete names pass through
+    /// unchanged.
+    fn resolve_family(&self, family: &str) -> String;
+
+    /// Whether the platform considers this family monospace-preferring
+    /// (drives fallback ordering for per-char matches).
+    fn family_prefers_monospace(&self, family: &str) -> bool;
+
+    /// Enumerate candidates for one shared-policy pass.
+    ///
+    /// Ordering must preserve the native discovery/cascade order. The backend
+    /// may filter by coverage but must not score weight/slant/spacing; that is
+    /// [`crate::font::resolver::FontResolver`]'s responsibility.
+    fn list_candidates(&self, query: &FontCandidateQuery) -> Vec<FontCandidate>;
+
+    /// Rank of each candidate in `FcFontSort` order for the default face and
+    /// a language.
+    ///
+    /// The slice is parallel to `candidates`. An empty return, or a `None`
+    /// rank, leaves that candidate unranked. Unranked equal scores keep the
+    /// driver's list order. Scoring is unchanged; only equal scores use this.
+    fn equal_score_sort_ranks(
+        &self,
+        _default_family: &str,
+        _lang: &str,
+        _candidates: &[FontCandidate],
+    ) -> Vec<Option<u32>> {
+        Vec::new()
+    }
+
+    /// Enumerate only an already chosen identity, without selecting a family
+    /// substitute. Native adapters can discard unrelated catalog entries
+    /// before opening files to establish their renderer identities.
+    /// Matching follows `ResolvedFontIdentity` equality (the stable key);
+    /// diagnostic PostScript names or backend provenance must not narrow it.
+    fn list_candidates_for_identity(
+        &self,
+        query: &FontCandidateQuery,
+        identity: &ResolvedFontIdentity,
+    ) -> Vec<FontCandidate> {
+        self.list_candidates(query)
+            .into_iter()
+            .filter(|candidate| candidate.matched.identity == *identity)
+            .collect()
+    }
+
+    /// Check whether an already-opened font covers `ch`, matching GNU
+    /// `font_has_char` (`src/font.c:3043-3072`, `src/ftfont.c:1555-1582`,
+    /// `src/macfont.m:2849-2875`).
+    ///
+    /// Native backends override this with an O(1) single-font coverage check
+    /// (cached per backend instance and cleared on catalog generation bumps) so
+    /// unseen characters never re-enumerate the entire system font catalog.
+    fn opened_font_has_char(&self, matched: &PlatformFontMatch, ch: char) -> bool {
+        let query = FontCandidateQuery {
+            scope: FontCandidateScope::All,
+            required: RequiredFontCoverage::Character(ch),
+            charset_ranges: Vec::new(),
+            languages: Vec::new(),
+            requested_weight: matched.weight().unwrap_or(400),
+            requested_slant: matched.slant(),
+            requested_width: FontWidth::Normal,
+            direction: TextDirection::for_char(ch),
+        };
+        self.list_candidates_for_identity(&query, &matched.identity)
+            .iter()
+            .any(|candidate| candidate.matched.identity == matched.identity)
+    }
+
+    /// Return `true` only when the backend has already built a catalog-wide
+    /// coverage snapshot for the current generation and proven that NO font in
+    /// the catalog covers `ch`.
+    ///
+    /// Used by `FontResolver::resolve_character` to skip walking every fontset
+    /// entry for guaranteed-uncovered characters without altering fallback
+    /// order or side effects (when no font covers `ch`, no fallback entry can
+    /// win or be promoted).
+    fn catalog_known_uncovered_char(&self, _ch: char) -> bool {
+        false
+    }
+
+    /// Enrich the selected candidate into an exact renderer identity.
+    ///
+    /// Discovery deliberately asks only for policy-relevant metadata because
+    /// Fontconfig changes enumeration order when renderer metadata is included
+    /// in `FcFontList`.  This hook runs once after shared policy chooses a
+    /// candidate, never while candidates are being scored.
+    fn finalize_match(&self, matched: PlatformFontCandidate) -> Option<PlatformFontMatch> {
+        matched.into_file_match()
+    }
+
+    /// Native metrics for the already selected exact candidate.
+    ///
+    /// Called once on a resolver cache miss, never for every enumerated
+    /// candidate. Backends whose ordinary metric probe already consumes the
+    /// exact identity (Fontconfig/FreeType) may return `None`.
+    fn design_metrics(&self, _matched: &PlatformFontMatch) -> Option<PlatformFontDesignMetrics> {
+        None
+    }
+
+    /// Observe whether the native catalog changed since the previous safe
+    /// point. Implementations must coalesce OS callbacks or rate-limit native
+    /// polling; this method is called from the evaluator redisplay path.
+    fn poll_catalog_change(&mut self) -> crate::font::catalog::FontCatalogChange;
+
+    /// Force an immediate native catalog freshness check and invalidate
+    /// backend caches, bypassing steady-state rate limits and publishing an
+    /// invalidation edge to peer services. Used by Lisp `(clear-font-cache)`.
+    fn force_refresh_catalog(&mut self) -> crate::font::catalog::FontCatalogChange {
+        self.advance_catalog_generation();
+        crate::font::catalog::FontCatalogChange::Changed
+    }
+
+    /// Process-wide id of the native catalog publication this backend
+    /// observes. `0` means the backend has no shared counter, so each
+    /// `Changed` poll is its own event.
+    fn published_catalog_generation(&self) -> u64 {
+        0
+    }
+
+    /// Advance to a fresh view of the platform font catalog.
+    ///
+    /// Native font objects can disappear or be replaced when the process font
+    /// catalog changes. Stateful backends must discard lookup metadata here;
+    /// already-published immutable assets remain owned by their frame users.
+    /// This is required even for stateless backends so adding backend-local
+    /// caching always requires an explicit generation-lifecycle decision.
+    fn advance_catalog_generation(&mut self);
+}
+
+/// The platform's default backend.
+pub fn default_font_backend() -> Box<dyn FontBackend> {
+    std::cfg_select! {
+        target_os = "macos" => {
+            Box::new(CoreTextBackend::default())
+        }
+        windows => {
+            Box::new(DirectWriteBackend::default())
+        }
+        target_os = "linux" => {
+            Box::new(FontconfigBackend::default())
+        }
+        _ => compile_error!("Neomacs has no native font catalog for this target"),
+    }
+}
+
+#[cfg(test)]
+#[path = "font_backend/tests/font_backend_test.rs"]
+mod tests;
+
+/// Pure-Rust snapshot of Fontconfig's 256-codepoint `FcCharSet` bitmap pages
+/// (`FcCharSetFirstPage` / `FcCharSetNextPage`), owned per backend instance
+/// without retaining native Fontconfig pointers.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FontCoveragePages {
+    pages: rustc_hash::FxHashMap<u32, [u32; 8]>,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl FontCoveragePages {
+    pub(crate) fn merge_page(&mut self, base: u32, map: [u32; 8]) {
+        let entry = self.pages.entry(base).or_insert([0; 8]);
+        for (dst, src) in entry.iter_mut().zip(map) {
+            *dst |= src;
+        }
+    }
+
+    pub(crate) fn insert_codepoint(&mut self, cp: u32) {
+        let base = cp & !0xff;
+        let offset = (cp & 0xff) as usize;
+        let entry = self.pages.entry(base).or_insert([0; 8]);
+        entry[offset >> 5] |= 1u32 << (offset & 31);
+    }
+
+    /// Mark an inclusive Unicode codepoint range `[first, last]` as covered.
+    /// Used by backends whose native APIs return Unicode ranges (e.g.
+    /// DirectWrite `IDWriteFontFace1::GetUnicodeRanges`).
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn insert_range(&mut self, first: u32, last: u32) {
+        let end = last.min(0x10_FFFF);
+        if first > end {
+            return;
+        }
+        let mut cp = first;
+        while cp <= end {
+            let base = cp & !0xff;
+            let page_end = (base | 0xff).min(end);
+            let words = self.pages.entry(base).or_insert([0; 8]);
+            let start_bit = (cp & 0xff) as usize;
+            let end_bit = (page_end & 0xff) as usize;
+            let start_word = start_bit >> 5;
+            let end_word = end_bit >> 5;
+            if start_word == end_word {
+                let width = (end_bit - start_bit + 1) as u32;
+                let mask = if width == 32 {
+                    u32::MAX
+                } else {
+                    ((1u32 << width) - 1) << (start_bit & 31)
+                };
+                words[start_word] |= mask;
+            } else {
+                words[start_word] |= u32::MAX << (start_bit & 31);
+                for word in &mut words[(start_word + 1)..end_word] {
+                    *word = u32::MAX;
+                }
+                let tail_bits = (end_bit & 31) as u32 + 1;
+                let tail_mask = if tail_bits == 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << tail_bits) - 1
+                };
+                words[end_word] |= tail_mask;
+            }
+            cp = page_end + 1;
+        }
+    }
+
+    pub(crate) fn has_char(&self, ch: char) -> bool {
+        let cp = u32::from(ch);
+        let base = cp & !0xff;
+        let Some(map) = self.pages.get(&base) else {
+            return false;
+        };
+        let offset = (cp & 0xff) as usize;
+        (map[offset >> 5] & (1u32 << (offset & 31))) != 0
+    }
+}
+
+/// Pure-Rust snapshot of CoreFoundation's `CFCharacterSetCreateBitmapRepresentation`
+/// layout (Apple CFCharacterSet reference):
+/// - Bytes `0..8192` encode BMP Plane 0 (`U+0000..=U+FFFF`), truncated if
+///   trailing bytes are zero (empty slice = empty set).
+/// - Any bytes past `8192` are repeated `[plane: u8, bitmap: up to 8192 bytes]`
+///   records for supplementary planes `1..=16`.
+/// - Within each plane, codepoint offset `c = cp & 0xFFFF` lives at byte
+///   `c >> 3`, bit `c & 7`.
+///
+/// Compiled on all platforms so the decoder's unit tests run everywhere without
+/// retaining Objective-C/CoreFoundation objects on `CoreTextBackend`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CoreTextCoverageBitmap {
+    planes: rustc_hash::FxHashMap<u8, Box<[u8]>>,
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+impl CoreTextCoverageBitmap {
+    const PLANE_BYTES: usize = 8192;
+
+    pub(crate) fn from_cf_bitmap(bytes: &[u8]) -> Self {
+        let mut planes = rustc_hash::FxHashMap::default();
+        if bytes.is_empty() {
+            return Self { planes };
+        }
+        let plane0_len = bytes.len().min(Self::PLANE_BYTES);
+        planes.insert(0, bytes[..plane0_len].to_vec().into_boxed_slice());
+        let mut rest = &bytes[plane0_len..];
+        while let Some((&plane, after_header)) = rest.split_first() {
+            let chunk_len = after_header.len().min(Self::PLANE_BYTES);
+            if plane <= 16 && chunk_len > 0 {
+                planes.insert(plane, after_header[..chunk_len].to_vec().into_boxed_slice());
+            }
+            rest = &after_header[chunk_len..];
+        }
+        Self { planes }
+    }
+
+    pub(crate) fn has_char(&self, ch: char) -> bool {
+        let cp = u32::from(ch);
+        let plane = (cp >> 16) as u8;
+        let Some(bitmap) = self.planes.get(&plane) else {
+            return false;
+        };
+        let offset = (cp & 0xffff) as usize;
+        let byte_index = offset >> 3;
+        bitmap
+            .get(byte_index)
+            .is_some_and(|byte| (byte & (1u8 << (offset & 7))) != 0)
+    }
+}

@@ -1,0 +1,885 @@
+;;; neo-win.el --- parse relevant switches and set up for Neomacs  -*- lexical-binding: t -*-
+
+;; Copyright (C) 2024-2026 Free Software Foundation, Inc.
+
+;; Author: FSF
+;; Keywords: terminals
+
+;; This file is part of GNU Emacs.
+
+;; GNU Emacs is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; GNU Emacs is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Neomacs is a GPU-accelerated display backend implemented in Rust.
+
+;;; Code:
+
+(eval-when-compile (require 'cl-lib))
+(unless (featurep 'neomacs)
+  (error "%s: Loading neo-win.el but not compiled with NEOMACS"
+         invocation-name))
+
+;; The GUI runtime loader loads common-win first; keep the dependency explicit
+;; so loading this file directly has the same prerequisites.
+(require 'term/common-win)
+;; This is an implementation fragment, not a public feature: loading it must not
+;; add a Neomacs-only symbol to `features'.  Reapplying its key defaults is
+;; idempotent and also keeps direct source-loading robust outside a dumped image.
+(load "term/neo-preload")
+;; `define-minor-mode' is a MACRO, so `easy-mmode' is a compile-time
+;; dependency and not a load-time one: a `:global t' mode without `:keymap'
+;; expands to `defcustom' / `defun' / `add-minor-mode', all of which are
+;; already in the dumped image.  No GNU `term/FOO-win.el' loads `easy-mmode'
+;; -- `grep -c define-minor-mode' answers 0 for all eight of them, and the two
+;; under `lisp/term/' that do have one (`tvi970.el:102', `vt100.el:41') are TTY
+;; files that are never dumped -- so requiring it at load time made this file
+;; the only window-system file in either editor that drags the library in.
+;; `eval-when-compile' still evaluates its body when the file is loaded as
+;; SOURCE, so the macro is available there too.  DIVERGENCES.md 194.
+(eval-when-compile (require 'easy-mmode))
+(require 'frame)
+(require 'mouse)
+(require 'scroll-bar)
+(require 'select)
+(require 'faces)
+(require 'menu-bar)
+(require 'fontset)
+
+;;; NS modifier policy (issue #442).
+
+;; GNU's macOS backend is AppKit, and it reads seven C variables at every
+;; `keyDown:' to cook the window server's raw modifier flags
+;; (`EV_MODIFIERS2', src/nsterm.m:397-425).  Neomacs renders through winit on
+;; every platform, so this window-system file owns the Lisp surface, with
+;; GNU's compiled-in defaults (nsterm.m:11568-11643).  The render thread
+;; cooks the same arithmetic from a compiled policy; see
+;; `neomacs-set-modifier-policy'.
+;;
+;; This file loads after the init file (the GUI runtime loader runs once
+;; frames are being created), while GNU's ns-win.el loads in the dump, before
+;; user init.  A user config that setq's the `mac-*' compatibility alias
+;; before this file loads therefore carries its value across here, exactly as
+;; GNU's dump-order load would have left it.
+
+(defvar ns-alternate-modifier 'meta
+  "This variable describes the behavior of the alternate or option key.
+Either SYMBOL, describing the behavior for any event,
+or (:ordinary SYMBOL :function SYMBOL :mouse SYMBOL), describing behavior
+separately for ordinary keys, function keys, and mouse events.
+
+Each SYMBOL is `control', `meta', `alt', `super', `hyper' or `none'.
+If `none', the key is ignored by Emacs and retains its standard meaning.")
+
+(defvar ns-right-alternate-modifier 'left
+  "This variable describes the behavior of the right alternate or option key.
+Either SYMBOL, describing the behavior for any event,
+or (:ordinary SYMBOL :function SYMBOL :mouse SYMBOL), describing behavior
+separately for ordinary keys, function keys, and mouse events.
+It can also be `left' to use the value of `ns-alternate-modifier' instead.
+
+Each SYMBOL is `control', `meta', `alt', `super', `hyper' or `none'.
+If `none', the key is ignored by Emacs and retains its standard meaning.")
+
+(defvar ns-command-modifier 'super
+  "This variable describes the behavior of the command key.
+Either SYMBOL, describing the behavior for any event,
+or (:ordinary SYMBOL :function SYMBOL :mouse SYMBOL), describing behavior
+separately for ordinary keys, function keys, and mouse events.
+
+Each SYMBOL is `control', `meta', `alt', `super', `hyper' or `none'.
+If `none', the key is ignored by Emacs and retains its standard meaning.")
+
+(defvar ns-right-command-modifier 'left
+  "This variable describes the behavior of the right command key.
+Either SYMBOL, describing the behavior for any event,
+or (:ordinary SYMBOL :function SYMBOL :mouse SYMBOL), describing behavior
+separately for ordinary keys, function keys, and mouse events.
+It can also be `left' to use the value of `ns-command-modifier' instead.
+
+Each SYMBOL is `control', `meta', `alt', `super', `hyper' or `none'.
+If `none', the key is ignored by Emacs and retains its standard meaning.")
+
+(defvar ns-control-modifier 'control
+  "This variable describes the behavior of the control key.
+Either SYMBOL, describing the behavior for any event,
+or (:ordinary SYMBOL :function SYMBOL :mouse SYMBOL), describing behavior
+separately for ordinary keys, function keys, and mouse events.
+
+Each SYMBOL is `control', `meta', `alt', `super', `hyper' or `none'.
+If `none', the key is ignored by Emacs and retains its standard meaning.")
+
+(defvar ns-right-control-modifier 'left
+  "This variable describes the behavior of the right control key.
+Either SYMBOL, describing the behavior for any event,
+or (:ordinary SYMBOL :function SYMBOL :mouse SYMBOL), describing behavior
+separately for ordinary keys, function keys, and mouse events.
+It can also be `left' to use the value of `ns-control-modifier' instead.
+
+Each SYMBOL is `control', `meta', `alt', `super', `hyper' or `none'.
+If `none', the key is ignored by Emacs and retains its standard meaning.")
+
+(defvar ns-function-modifier 'none
+  "This variable describes the behavior of the function (fn) key.
+Either SYMBOL, describing the behavior for any event,
+or (:ordinary SYMBOL :function SYMBOL :mouse SYMBOL), describing behavior
+separately for ordinary keys, function keys, and mouse events.
+
+Each SYMBOL is `control', `meta', `alt', `super', `hyper' or `none'.
+If `none', the key is ignored by Emacs and retains its standard meaning.")
+
+(defun neomacs--sync-modifier-policy ()
+  "Compile the NS modifier variables and ship the policy to the render thread."
+  (when (fboundp 'neomacs-set-modifier-policy)
+    (condition-case err
+        (neomacs-set-modifier-policy)
+      (error (display-warning 'neomacs
+                              (format "compiling the NS modifier policy failed: %s"
+                                      (error-message-string err))
+                              :error)))))
+
+(defun neomacs--queue-modifier-policy-sync (&rest _ignored)
+  "Re-compile the NS modifier policy once the pending variable set lands.
+Watchers run before the write (GNU: \"about to be set\", src/data.c), so the
+recompile is deferred to the next event-loop turn, where every variable
+reads its post-set value."
+  (run-with-timer 0 nil #'neomacs--sync-modifier-policy))
+
+(defun neomacs--setup-modifier-policy ()
+  "Install the NS modifier variables and keep the render policy in sync."
+  ;; GNU's second alias chain (term/ns-win.el:560-568): the `ns-option*'
+  ;; names are aliases of the `ns-alternate*' variables.  This hop must
+  ;; exist BEFORE the transfer below, so an init-time setq of the
+  ;; `mac-option*' alias resolves into the variable the render policy
+  ;; reads.
+  (defvaralias 'ns-option-modifier 'ns-alternate-modifier)
+  (defvaralias 'ns-right-option-modifier 'ns-right-alternate-modifier)
+  ;; GNU's Choi/Mitsuharu Carbon-port compatibility aliases
+  ;; (term/ns-win.el:208-215).  When a user's init file setq'd an alias
+  ;; before this file loaded, move its value to the base first: GNU's
+  ;; `defvaralias' only migrates an alias value to a VOID base
+  ;; (eval.c:679-685), and discards it when the base already has one, but
+  ;; GNU never faces that case because its aliases exist in the dump.
+  (dolist (pair '((mac-command-modifier . ns-command-modifier)
+                  (mac-right-command-modifier . ns-right-command-modifier)
+                  (mac-control-modifier . ns-control-modifier)
+                  (mac-right-control-modifier . ns-right-control-modifier)
+                  (mac-option-modifier . ns-option-modifier)
+                  (mac-right-option-modifier . ns-right-option-modifier)
+                  (mac-function-modifier . ns-function-modifier)))
+    (let ((alias (car pair))
+          (base (cdr pair)))
+      ;; An init-time setq of the alias wins, exactly as GNU's dump-order
+      ;; load would have delivered it (the setq would have written through
+      ;; the already-existing alias).
+      (when (boundp alias)
+        (set base (symbol-value alias)))
+      (defvaralias alias base)))
+  ;; Watch the base names: alias writes resolve to the base, and
+  ;; `defvaralias' clears any watchers installed on the alias.
+  (dolist (var '(ns-alternate-modifier ns-right-alternate-modifier
+                 ns-command-modifier ns-right-command-modifier
+                 ns-control-modifier ns-right-control-modifier
+                 ns-function-modifier))
+    (let ((watcher #'neomacs--queue-modifier-policy-sync))
+      (unless (member watcher (get-variable-watchers var))
+        (add-variable-watcher var watcher))))
+  (neomacs--sync-modifier-policy))
+
+(when (eq system-type 'darwin)
+  (neomacs--setup-modifier-policy))
+
+(defvar x-invocation-args)
+(defvar x-command-line-resources)
+
+(defun neomacs-suspend-error ()
+  "Don't allow suspending if any of the frames are Neomacs frames."
+  (if (memq 'neo (mapcar 'window-system (frame-list)))
+      (error "Cannot suspend Emacs while a Neomacs GUI frame exists")))
+
+(defalias 'x-win-suspend-error #'neomacs-suspend-error)
+
+(defvar neomacs-initialized nil
+  "Non-nil if Neomacs windowing has been initialized.")
+
+(declare-function x-handle-args "common-win" (args))
+(declare-function x-open-connection "neomacsfns.c"
+                  (display &optional xrm-string must-succeed))
+(defvar initial-window-system)
+
+;; `x-display-name' is NOT re-declared here.  It belongs to
+;; `term/common-win.el' (:145), which this file requires above and which
+;; `lisp/loadup.el' now preloads, exactly as GNU's six window-system branches
+;; do -- and no `term/FOO-win.el' in GNU re-declares it either; `term/x-win.el'
+;; only writes `(defvar x-display-name)' at :1223, the value-less form that
+;; silences the compiler.  A second `defvar' WITH a docstring is not a no-op:
+;; `internal--define-uninitialized-variable' (src/eval.c:911) installs the
+;; docstring unconditionally, so the copy that used to sit here -- "The display
+;; name specifying the display to connect to." -- overwrote GNU's text ("The
+;; name of the window display on which Emacs was started ...") the moment a GUI
+;; frame opened.  DIVERGENCES.md 179.
+
+(add-to-list 'display-format-alist '(".*" . neo))
+
+(defun neomacs--window-setup ()
+  "Finish Neomacs GUI setup after GNU startup completes frame setup."
+  (remove-hook 'window-setup-hook #'neomacs--window-setup)
+
+  ;; Cursor blinking is handled by the render thread.  Sync blink state to
+  ;; the render thread and suppress the Emacs-side blink timer.
+  (neomacs--setup-cursor-blink)
+
+  ;; Enable pixel-precise scrolling for smooth touchpad support while
+  ;; preserving `make-cursor-line-fully-visible' (GNU default t) so
+  ;; `-Q' matches GNU Emacs cursor-row scrolling semantics.
+  (when (fboundp 'pixel-scroll-precision-mode)
+    (let ((saved (default-value 'make-cursor-line-fully-visible)))
+      (pixel-scroll-precision-mode 1)
+      (setq-default make-cursor-line-fully-visible saved))))
+
+;; Do the actual window system setup here.
+(cl-defmethod window-system-initialization (&context (window-system neo)
+                                            &optional display)
+  "Initialize the Neomacs window system.
+WINDOW-SYSTEM is, aptly, `neo'.
+DISPLAY is the name of the display Emacs should connect to."
+  (cl-assert (not neomacs-initialized))
+
+  ;; Make sure we have a valid resource name.
+  (when (boundp 'x-resource-name)
+    (unless (stringp x-resource-name)
+      (let (i)
+	(setq x-resource-name (copy-sequence invocation-name))
+	;; Change any . or * characters in x-resource-name to hyphens.
+	(while (setq i (string-match "[.*]" x-resource-name))
+	  (aset x-resource-name i ?-)))))
+
+  ;; The ordinary GUI's native connection supplies x-display-name before
+  ;; handle-args; an explicit display argument still takes precedence.
+  ;; Daemons start unseeded, and follow the native backend's Wayland-first
+  ;; choice at each environment level. An inherited anonymous socket does
+  ;; not invent a display name for a later direct make-frame request.
+  (x-open-connection (or display
+                        (and (not (daemonp)) x-display-name)
+                        (setq x-display-name
+                              (if (daemonp)
+                                  (or (cl-loop
+                                       for frame in (list (selected-frame) nil)
+                                       thereis (cl-loop
+                                                for variable in '("WAYLAND_DISPLAY" "DISPLAY")
+                                                for value = (getenv variable frame)
+                                                when (and value (> (length value) 0))
+                                                return value))
+                                      (error "Please specify display"))
+                                (or (getenv "DISPLAY" (selected-frame))
+                                    (getenv "DISPLAY")))))
+		     x-command-line-resources
+		     ;; Exit Emacs with fatal error if this fails and we
+                     ;; are the initial display.
+		     (eq initial-window-system 'neo))
+
+  ;; Setup the default fontset.
+  (create-default-fontset)
+  ;; Create the standard fontset.
+  (condition-case err
+      (create-fontset-from-fontset-spec standard-fontset-spec t)
+    (error (display-warning
+            'initialization
+            (format "Creation of the standard fontset failed: %s" err)
+            :error)))
+
+  ;; Create fontsets specified in X resources "Fontset-N" (N is 0, 1, ...).
+  (create-fontset-from-x-resource)
+
+  (add-hook 'suspend-hook #'neomacs-suspend-error)
+  (add-hook 'window-setup-hook #'neomacs--window-setup)
+
+  (setq neomacs-initialized t))
+
+;; Handle args function (required by common-win)
+(cl-defmethod handle-args-function (args &context (window-system neo))
+  (x-handle-args args))
+
+;; Frame creation for Neomacs
+;; Use x-create-frame-with-faces to properly initialize faces with colors
+(cl-defmethod frame-creation-function (params &context (window-system neo))
+  (x-create-frame-with-faces params))
+
+;; Typed visual configuration owned by the Rust display protocol.
+(declare-function neomacs--effect-set "neomacsterm.c" (effect &rest properties))
+(declare-function neomacs-effect-get "neomacsterm.c" (effect))
+(declare-function neomacs-effect-schema "neomacsterm.c" (effect))
+(declare-function neomacs--effects-apply "neomacsterm.c" (profile))
+(declare-function neomacs-effect-names "neomacsterm.c" (&optional scope))
+
+;; Clipboard integration
+(declare-function neomacs-clipboard-set "neomacsfns.c" (text))
+(declare-function neomacs-clipboard-get "neomacsfns.c" ())
+
+;; Primary selection integration
+(declare-function neomacs-primary-selection-set "neomacsfns.c" (text))
+(declare-function neomacs-primary-selection-get "neomacsfns.c" ())
+(declare-function neomacs-primary-selection-owner "neomacsfns.c" ())
+
+(defun neomacs--sync-cursor-blink ()
+  "Sync `blink-cursor-mode' state to the render thread."
+  (when (fboundp 'neomacs--effect-set)
+    (neomacs--effect-set
+     'cursor-blink
+     :enabled (and (boundp 'blink-cursor-mode) blink-cursor-mode t)
+     :interval (if (boundp 'blink-cursor-interval) blink-cursor-interval 0.5))))
+
+(defun neomacs--cancel-core-cursor-blink-timers ()
+  "Cancel GNU Lisp cursor blink timers.
+Neomacs renders cursor blink in the Rust render thread, so the Lisp timers
+should not keep waking the command loop while Emacs is otherwise idle."
+  (when (and (boundp 'blink-cursor-timer) blink-cursor-timer)
+    (cancel-timer blink-cursor-timer)
+    (setq blink-cursor-timer nil))
+  (when (and (boundp 'blink-cursor-idle-timer) blink-cursor-idle-timer)
+    (cancel-timer blink-cursor-idle-timer)
+    (setq blink-cursor-idle-timer nil)))
+
+(defun neomacs--blink-cursor-check ()
+  "Neomacs replacement for `blink-cursor-check'.
+Return the same focus/mode predicate as GNU, but leave visual blinking to the
+render thread instead of creating Lisp timers."
+  (remove-hook 'post-command-hook #'blink-cursor-check)
+  (neomacs--cancel-core-cursor-blink-timers)
+  (neomacs--sync-cursor-blink)
+  (blink-cursor--should-blink))
+
+(defun neomacs--blink-cursor-start ()
+  "Neomacs replacement for `blink-cursor-start'."
+  (neomacs--blink-cursor-check))
+
+(defun neomacs--blink-cursor-start-idle-timer ()
+  "Neomacs replacement for `blink-cursor--start-idle-timer'."
+  (neomacs--blink-cursor-check))
+
+(defun neomacs--blink-cursor-start-timer ()
+  "Neomacs replacement for `blink-cursor--start-timer'."
+  (neomacs--blink-cursor-check))
+
+(defun neomacs--blink-cursor-timer-function ()
+  "Neomacs replacement for `blink-cursor-timer-function'."
+  (neomacs--blink-cursor-check)
+  nil)
+
+(defun neomacs--sync-cursor-blink-after-mode (&rest _)
+  "Sync render-thread cursor blink after `blink-cursor-mode' changes."
+  (neomacs--cancel-core-cursor-blink-timers)
+  (neomacs--sync-cursor-blink))
+
+(defun neomacs--override-cursor-blink-function (symbol function)
+  "Install FUNCTION as Neomacs override advice for SYMBOL."
+  (advice-remove symbol function)
+  (advice-add symbol :override function `((name . ,function))))
+
+(defun neomacs--setup-cursor-blink ()
+  "Set up render-thread cursor blinking.
+Syncs current blink state and advises `blink-cursor-mode' for future changes.
+Also suppresses the Emacs-side blink timer since the render thread handles it."
+  (neomacs--cancel-core-cursor-blink-timers)
+  (neomacs--override-cursor-blink-function
+   'blink-cursor-check #'neomacs--blink-cursor-check)
+  (neomacs--override-cursor-blink-function
+   'blink-cursor-start #'neomacs--blink-cursor-start)
+  (neomacs--override-cursor-blink-function
+   'blink-cursor--start-idle-timer #'neomacs--blink-cursor-start-idle-timer)
+  (neomacs--override-cursor-blink-function
+   'blink-cursor--start-timer #'neomacs--blink-cursor-start-timer)
+  (neomacs--override-cursor-blink-function
+   'blink-cursor-timer-function #'neomacs--blink-cursor-timer-function)
+  (when (fboundp 'blink-cursor-mode)
+    (advice-remove 'blink-cursor-mode #'neomacs--sync-cursor-blink-after-mode)
+    (advice-add 'blink-cursor-mode :after
+                #'neomacs--sync-cursor-blink-after-mode
+                '((name . neomacs-sync-blink))))
+  (neomacs--sync-cursor-blink))
+
+(defun x-clipboard-yank ()
+  "Insert the clipboard contents, or the last stretch of killed text."
+  (declare (obsolete clipboard-yank "25.1"))
+  (interactive "*")
+  (let ((clipboard-text (gui--selection-value-internal 'CLIPBOARD))
+        (select-enable-clipboard t))
+    (when (and clipboard-text (> (length clipboard-text) 0))
+      ;; Avoid asserting ownership of CLIPBOARD, which will cause
+      ;; `gui-selection-value' to return nil in the future.
+      (let ((select-enable-clipboard nil))
+        (kill-new clipboard-text)))
+    (yank)))
+
+;; Selection protocol (CLIPBOARD + PRIMARY)
+(cl-defmethod gui-backend-set-selection (selection value
+                                         &context (window-system neo))
+  "Set SELECTION to VALUE on the Neomacs display.
+SELECTION is a symbol like `CLIPBOARD' or `PRIMARY'."
+  (let ((text (and value
+                   (if (stringp value) value
+                     (substring-no-properties (symbol-name value))))))
+    (cond
+     ((eq selection 'CLIPBOARD)
+      (when (fboundp 'neomacs-clipboard-set)
+        (neomacs-clipboard-set text)))
+     ((eq selection 'PRIMARY)
+      (when (fboundp 'neomacs-primary-selection-set)
+        (neomacs-primary-selection-set text))))))
+
+(cl-defmethod gui-backend-selection-owner-p (selection
+                                             &context (window-system neo))
+  "Return non-nil if this Emacs owns SELECTION on the Neomacs display.
+nil means PRIMARY, as in GNU (nsselect.m:506, w32-win.el:450).  Ownership of
+PRIMARY comes from the native backend that owns its state.  The
+system CLIPBOARD changes hands without notice, so this reports nil for it,
+and `gui--selection-value-internal' only trusts this predicate for CLIPBOARD
+on x and haiku anyway (lisp/select.el:230-236).
+
+`deactivate-mark' (lisp/simple.el:7056-7066) republishes the region to
+PRIMARY only when this predicate holds or nobody owns PRIMARY; without it
+an earlier PRIMARY value stayed stale on displays whose PRIMARY is
+process-local.  On Linux, an ownership result of `unknown' is conservative:
+it must not be treated as ours and bypass GNU's Bug#11772 foreign-owner
+guard."
+  (and (memq selection '(nil PRIMARY))
+       (fboundp 'neomacs-primary-selection-owner)
+       (eq (neomacs-primary-selection-owner) 'this-process)))
+
+(cl-defmethod gui-backend-get-selection (selection-symbol _target-type
+                                          &context (window-system neo)
+                                          &optional _time-stamp _terminal)
+  "Get the value of SELECTION-SYMBOL from the Neomacs display."
+  (cond
+   ((eq selection-symbol 'CLIPBOARD)
+    (when (fboundp 'neomacs-clipboard-get)
+      (neomacs-clipboard-get)))
+   ((eq selection-symbol 'PRIMARY)
+    (when (fboundp 'neomacs-primary-selection-get)
+      (neomacs-primary-selection-get)))))
+
+(cl-defmethod gui-backend-selection-exists-p (selection
+                                              &context (window-system neo))
+  "Return non-nil if SELECTION exists on the Neomacs display."
+  (cond
+   ((eq selection 'CLIPBOARD)
+    (when (fboundp 'neomacs-clipboard-get)
+      (let ((text (neomacs-clipboard-get)))
+        (and text (not (string-empty-p text))))))
+   ((eq selection 'PRIMARY)
+    (when (fboundp 'neomacs-primary-selection-get)
+      (not (null (neomacs-primary-selection-get)))))))
+
+(defcustom x-display-cursor-at-start-of-preedit-string nil
+  "If non-nil, display the cursor at the start of any pre-edit text."
+  :version "29.1"
+  :type 'boolean
+  :group 'neomacs)
+
+(defvar x-preedit-overlay nil
+  "The overlay currently used to display preedit text from a compose sequence.")
+
+(defun x-clear-preedit-text ()
+  "Clear the pre-edit overlay and remove itself from `pre-command-hook'."
+  (when x-preedit-overlay
+    (delete-overlay x-preedit-overlay)
+    (setq x-preedit-overlay nil))
+  (remove-hook 'pre-command-hook #'x-clear-preedit-text))
+
+(defun x-preedit-text (event)
+  "Display preedit text from a compose sequence in EVENT."
+  (interactive "e")
+  (when x-preedit-overlay
+    (delete-overlay x-preedit-overlay)
+    (setq x-preedit-overlay nil)
+    (remove-hook 'pre-command-hook #'x-clear-preedit-text))
+  (when (nth 1 event)
+    (let ((string (propertize (nth 1 event) 'face '(:underline t))))
+      (setq x-preedit-overlay (make-overlay (point) (point)))
+      (add-hook 'pre-command-hook #'x-clear-preedit-text)
+      (overlay-put x-preedit-overlay 'window (selected-window))
+      (overlay-put x-preedit-overlay 'before-string
+                   (if x-display-cursor-at-start-of-preedit-string
+                       (propertize string 'cursor t)
+                     string)))))
+
+(defun x-device-class (name)
+  "Return the device class of NAME.
+Users should not call this function; see `device-class' instead."
+  (and name
+       (let ((downcased-name (downcase name)))
+         (cond
+          ((string-match-p "XTEST" name) 'test)
+          ((string= "Virtual core pointer" name) 'core-pointer)
+          ((string= "Virtual core keyboard" name) 'core-keyboard)
+          ((string-match-p "eraser" downcased-name) 'eraser)
+          ((string-match-p " pad" downcased-name) 'pad)
+          ((or (string-match-p "wacom" downcased-name)
+               (string-match-p "pen" downcased-name)
+               (string-match-p "stylus" downcased-name))
+           'pen)
+          ((or (string-prefix-p "xwayland-touch:" name)
+               (string-match-p "touchscreen" downcased-name))
+           'touchscreen)
+          ((or (string-match-p "trackpoint" downcased-name)
+               (string-match-p "stick" downcased-name))
+           'trackpoint)
+          ((or (string-match-p "mouse" downcased-name)
+               (string-match-p "optical" downcased-name)
+               (string-match-p "pointer" downcased-name))
+           'mouse)
+          ((string-match-p "cursor" downcased-name) 'puck)
+          ((or (string-match-p "keyboard" downcased-name)
+               (string= name "USB USB Keykoard"))
+           'keyboard)
+          ((string-match-p "button" downcased-name) 'power-button)
+          ((string-match-p "touchpad" downcased-name) 'touchpad)
+          ((or (string-match-p "midi" downcased-name)
+               (string-match-p "piano" downcased-name))
+           'piano)
+          ((or (string-match-p "wskbd" downcased-name)
+               (and (string-match-p "/dev" downcased-name)
+                    (string-match-p "kbd" downcased-name)))
+           'keyboard)))))
+
+;; The value-less form, which is what GNU writes here: `term/x-win.el:1634'
+;; is `(defvar x-input-coding-function)', because the variable itself is
+;; `src/xterm.c:32993' `DEFVAR_LISP' and this file only silences the compiler
+;; before `setq'ing it below (GNU does the same at `term/x-win.el:1654').  A
+;; `defvar' WITH a docstring is not a no-op:
+;; `internal--define-uninitialized-variable' installs the docstring
+;; unconditionally (`src/eval.c:909-912'), so the copy that used to sit here --
+;; "Function used to determine the coding system for input method text." --
+;; replaced GNU's C text ("Function used to determine the coding system used by
+;; input methods.") the moment a GUI frame opened, and replaced the integer
+;; `variable-documentation' the snarf installs with a string, which is exactly
+;; what `lisp/help-fns.el:531-538' reads to decide a variable is defined in C.
+;; Same defect as the `x-display-name' one ledger 179 deleted at :70, 296 lines
+;; further down the same file.  DIVERGENCES.md 189.
+(defvar x-input-coding-function)
+
+(defun x-get-input-coding-system (x-locale)
+  "Return a coding system for the locale X-LOCALE.
+Return a coding system able to decode text sent with the input
+method locale X-LOCALE, or nil if no coding system was found."
+  (if (equal x-locale "C")
+      'ascii
+    (let ((locale (locale-translate (downcase x-locale))))
+      (or (locale-name-match locale locale-preferred-coding-systems)
+          (when locale
+            (if (string-match "\\.\\([^@]+\\)" locale)
+                (locale-charset-to-coding-system
+                 (match-string 1 locale))))
+          (let ((language-name
+                 (locale-name-match locale locale-language-names)))
+            (and (consp language-name) (cdr language-name)))))))
+
+(setq x-input-coding-function #'x-get-input-coding-system)
+
+(define-key special-event-map [preedit-text] #'x-preedit-text)
+
+;; Drag-and-drop file handling
+(require 'dnd)
+
+(defun neomacs-drag-n-drop (event)
+  "Handle a drag-n-drop EVENT by opening dropped files.
+Files are opened via the standard `dnd-protocol-alist' handlers."
+  (interactive "e")
+  (let* ((window (posn-window (event-start event)))
+         (urls (car (cdr (cdr event)))))
+    (cond ((window-live-p window)
+           (select-window window))
+          ((frame-live-p window)
+           (select-frame window)))
+    (raise-frame)
+    (setq window (selected-window))
+    (when (listp urls)
+      (dnd-handle-multiple-urls window urls 'private)
+      (when (window-live-p window)
+        (set-buffer (window-buffer window))))))
+
+(define-key special-event-map [drag-n-drop] #'neomacs-drag-n-drop)
+
+;; Frame opacity
+(defun neomacs-set-frame-opacity (opacity &optional frame)
+  "Set FRAME's background opacity to OPACITY (0.0 fully transparent, 1.0 opaque).
+OPACITY can be a float (0.0-1.0) or an integer (0-100).
+If FRAME is nil, use the selected frame.
+This sets the `alpha-background' frame parameter, which makes the
+background transparent while keeping text fully opaque."
+  (interactive "nOpacity (0.0-1.0 or 0-100): ")
+  (let ((f (or frame (selected-frame))))
+    (set-frame-parameter f 'alpha-background opacity)))
+
+;; Menu bar keyboard access (F10)
+(defun neomacs-menu-bar-open (&optional frame initial-x)
+  "Open the Neomacs menu bar.
+This follows the X/PGTK backend shape: when the frame has a menu bar,
+the backend menu accelerator is used if present; otherwise fall back to
+`popup-menu' so Lisp still drives command lookup and execution."
+  (interactive "i")
+  (cond
+   ((and (not (zerop (or (frame-parameter frame 'menu-bar-lines) 0)))
+         (fboundp 'accelerate-menu))
+    (accelerate-menu frame))
+   (t
+    (force-mode-line-update)
+    (redisplay)
+    (let* ((x (max (or initial-x 0) tty-menu--initial-menu-x))
+           (menu (menu-bar-menu-at-x-y x 0 frame)))
+      (popup-menu (or
+                   (lookup-key-ignore-too-long
+                    global-map (vector 'menu-bar menu))
+                   (lookup-key-ignore-too-long
+                    (current-local-map) (vector 'menu-bar menu))
+                   (cdar (minor-mode-key-binding (vector 'menu-bar menu)))
+                   (mouse-menu-bar-map))
+                  (posn-at-x-y x 0 frame t) nil t)))))
+
+;;; Scroll indicators
+
+(declare-function neomacs-set-scroll-indicators "neomacsterm.c" (enabled))
+
+(define-minor-mode neomacs-scroll-indicator-mode
+  "Toggle scroll position indicators and active window focus ring."
+  :global t
+  :group 'frames
+  :init-value nil
+  (neomacs-set-scroll-indicators neomacs-scroll-indicator-mode))
+
+;;; Desktop notifications
+
+(defun neomacs-notify (title body &optional urgency)
+  "Show a desktop notification with TITLE and BODY.
+URGENCY is one of `low', `normal' (default), or `critical'."
+  (interactive "sTitle: \nsBody: ")
+  (require 'notifications)
+  (notifications-notify
+   :title title
+   :body body
+   :app-name "Neomacs"
+   :urgency (or urgency 'normal)))
+
+;;; Borderless mode toggle
+
+(defun neomacs-toggle-decorations (&optional frame)
+  "Toggle between decorated and borderless window mode.
+Borderless mode only removes the native window decorations, as GNU Emacs
+does for the `undecorated' frame parameter.  Buffer text starts at the top
+of the frame."
+  (interactive)
+  (let* ((f (or frame (selected-frame)))
+         (currently-undecorated (frame-parameter f 'undecorated)))
+    (set-frame-parameter f 'undecorated (not currently-undecorated))))
+
+;;; GPU Toolbar
+
+(defcustom neomacs-toolbar-icon-theme 'vscode-like
+  "Icon theme used for GPU tool-bar image lookup.
+The value `gnu' keeps GNU Emacs image lookup unchanged.  Other values
+replace recognized GNU tool-bar image names with SVG files from
+\"etc/toolbar-icons\" and fall back to GNU images when no themed icon exists."
+  :type '(choice (const :tag "GNU Emacs images" gnu)
+                 (const :tag "Neomacs" neomacs)
+                 (const :tag "VS Code-like" vscode-like)
+                 (const :tag "JetBrains-like" jetbrains-like)
+                 (const :tag "Atom-like" atom-like)
+                 (const :tag "Material" material))
+  :group 'frames)
+
+(defcustom neomacs-toolbar-icon-directory nil
+  "Directory containing user-provided SVG tool-bar icons.
+When non-nil, this directory is checked before `neomacs-toolbar-icon-theme'.
+Files should use GNU tool-bar image base names, for example \"save.svg\" or
+\"mail/compose.svg\"."
+  :type '(choice (const :tag "Use selected theme" nil)
+                 directory)
+  :group 'frames)
+
+;;; Extra spacing (line-height and letter-spacing)
+
+(declare-function neomacs-set-extra-spacing "neomacsterm.c"
+  (line-spacing letter-spacing))
+
+(defcustom neomacs-extra-line-spacing 0
+  "Extra vertical spacing between text rows in pixels.
+Applied at the render level on top of Emacs line-spacing."
+  :type 'integer
+  :group 'frames
+  :set (lambda (sym val)
+         (set-default sym val)
+         (neomacs-set-extra-spacing
+          val (if (boundp 'neomacs-extra-letter-spacing)
+                  neomacs-extra-letter-spacing 0))))
+
+(defcustom neomacs-extra-letter-spacing 0
+  "Extra horizontal spacing between characters in pixels.
+Applied at the render level."
+  :type 'integer
+  :group 'frames
+  :set (lambda (sym val)
+         (set-default sym val)
+         (neomacs-set-extra-spacing
+          (if (boundp 'neomacs-extra-line-spacing)
+              neomacs-extra-line-spacing 0)
+          val)))
+
+;;; Background gradient
+
+;; The effect profile is no longer a single opaque option.  Every property is
+;; its own `defcustom' in neomacs-effects.el, generated for the decorative
+;; effects and written by hand for the ones people tune, so customization is
+;; discoverable and typed rather than a list of sexps.  There is no public
+;; setter: `neomacs--effect-set' exists only to mirror GNU options such as
+;; `blink-cursor-mode' into the renderer, and for buffer-local cursor profiles.
+
+(defvar-local neomacs-cursor-effect nil
+  "Per-buffer cursor effect profile.
+The value is one entry or a list of entries in `neomacs-effects' format.
+Only cursor effects are used when rendering this buffer's cursor.")
+
+;;; Display / cursor debug state dump (issue #855)
+
+(defconst neomacs--display-debug-capture-timeout 2.0
+  "Seconds `neomacs-dump-display-state' waits for fresh cursor geometry.")
+
+(defun neomacs--display-debug-bundle ()
+  "Return the live display debug bundle as a JSON alist.
+Reading it also arms in-process `neomacs::cursor_geometry' capture."
+  (json-parse-string (neomacs--frame-snapshot nil 'display-debug)
+                     :object-type 'alist :array-type 'array
+                     :null-object :null :false-object :false))
+
+(defun neomacs--display-debug-new-stages (before after)
+  "Return the geometry stages logged in AFTER that BEFORE did not have.
+BEFORE and AFTER are bundles from `neomacs--display-debug-bundle'.  The
+result is a list of the symbols `layout' and `draw'."
+  (let ((old (append (alist-get 'cursor_geometry_log before) nil))
+        stages)
+    (dolist (line (append (alist-get 'cursor_geometry_log after) nil))
+      (unless (member line old)
+        (when (and (string-match-p " stage=layout " line) (not (memq 'layout stages)))
+          (push 'layout stages))
+        (when (and (string-match-p " stage=draw " line) (not (memq 'draw stages)))
+          (push 'draw stages))))
+    stages))
+
+(defun neomacs-dump-display-state (&optional path)
+  "Write a JSON debug bundle of live Neomacs display state to PATH.
+The bundle holds the render thread's last-presented state (presentation
+id, frame sequence, retained-static vs. full-render path, scale/surface
+size, cursor blink/visibility/inverse-video, animation override, and
+input-scroll offset) and the frame snapshot, both captured BEFORE any
+redisplay, so a stale frame is recorded as it was.
+
+It then arms in-process `neomacs::cursor_geometry' capture, forces one
+redisplay, and waits up to `neomacs--display-debug-capture-timeout'
+seconds for a fresh `stage=layout' and `stage=draw' pair.  So, unlike
+earlier versions, the command may repaint the frame; the pre-redisplay
+state above is what a repaint could change.  The bundle's
+`cursor_geometry_log' holds those lines (with any earlier ones, when
+`RUST_LOG' pre-armed the target), and `post_redisplay_last_presented'
+the render state after that redisplay.  If the pair does not arrive in
+time, the bundle is still written and `cursor_geometry_capture_error'
+says which stage was missing; otherwise that field is null.  No
+environment variable is needed.  Capture stays armed afterwards in a
+bounded 64-line ring, so later dumps also carry multi-frame history.
+
+The JSON bundle includes visible buffer text in `frame_snapshot.text';
+review and remove any private content before sharing it publicly.
+
+When called interactively without a prefix argument, or via
+`Help -> Dump Display Debug State', writes immediately without opening the
+minibuffer so the active window and cursor state are captured undisturbed.
+With a prefix argument (`C-u'), prompts for the destination file.
+
+When PATH is nil, uses `$NEOMACS_DEBUG_DISPLAY_DUMP' if set (treating an
+existing directory as a target folder), or otherwise creates a timestamped
+file in `temporary-file-directory'.  Returns the written file path."
+  (interactive (list (when current-prefix-arg
+                       (read-file-name "Write display debug state to: "))))
+  (let* ((env-path (getenv "NEOMACS_DEBUG_DISPLAY_DUMP"))
+         (default-name (format "neomacs-display-debug-%d-%d.json"
+                               (emacs-pid)
+                               (floor (float-time))))
+         (target
+          (cond
+           ((and (stringp path) (not (string-empty-p path)))
+            (if (file-directory-p path)
+                (expand-file-name default-name path)
+              (expand-file-name path)))
+           ((and (stringp env-path) (not (string-empty-p env-path)))
+            (if (file-directory-p env-path)
+                (expand-file-name default-name env-path)
+              (expand-file-name env-path)))
+           (t
+            (expand-file-name default-name temporary-file-directory))))
+         ;; The unhealed state first: no redisplay has run yet.
+         (before (neomacs--display-debug-bundle))
+         (started (float-time))
+         (deadline (+ started neomacs--display-debug-capture-timeout))
+         after stages)
+    (force-window-update)
+    (while (progn
+             (redisplay t)
+             (setq after (neomacs--display-debug-bundle)
+                   stages (neomacs--display-debug-new-stages before after))
+             (and (not (and (memq 'layout stages) (memq 'draw stages)))
+                  (< (float-time) deadline)))
+      (sit-for 0.05))
+    (let ((bundle (copy-sequence before))
+          (missing (delq nil (list (unless (memq 'layout stages) "stage=layout")
+                                   (unless (memq 'draw stages) "stage=draw")))))
+      (setf (alist-get 'cursor_geometry_log bundle)
+            (alist-get 'cursor_geometry_log after))
+      (setf (alist-get 'cursor_geometry_capture_enabled bundle)
+            (alist-get 'cursor_geometry_capture_enabled after))
+      (setf (alist-get 'post_redisplay_last_presented bundle)
+            (alist-get 'last_presented after))
+      (setf (alist-get 'cursor_geometry_capture_error bundle)
+            (if missing
+                (format "no fresh %s line within %.1f s of a forced redisplay"
+                        (string-join missing " or ")
+                        neomacs--display-debug-capture-timeout)
+              :null))
+      (setf (alist-get 'cursor_geometry_capture_wait_ms bundle)
+            (round (* 1000 (- (float-time) started))))
+      (let ((coding-system-for-write 'no-conversion))
+        (with-temp-file target
+          (set-buffer-multibyte nil)
+          (insert (json-serialize bundle :null-object :null :false-object :false))))
+      (message
+       (if missing
+           "Wrote display debug state to %s (forced a repaint; cursor geometry incomplete: %s; see cursor_geometry_capture_error)"
+         "Wrote display debug state to %s (forced a repaint for fresh cursor geometry; capture stays armed, 64-line ring)")
+       target (string-join missing ", ")))
+    target))
+
+(when (boundp 'menu-bar-help-menu)
+  (define-key-after menu-bar-help-menu [neomacs-dump-display-state]
+    '(menu-item "Dump Display Debug State" neomacs-dump-display-state
+                :help "Write live display and cursor debug snapshot to a JSON file")
+    'send-emacs-bug-report))
+
+;; Provide the feature
+;; The customization surface: one option per property for the slots people
+;; tune, one per effect for the decorative gallery.  Loaded here so the options
+;; exist as soon as the display does, which is what lets `custom-file' restore
+;; them without an explicit `require'.
+(require 'neomacs-effects nil t)
+
+(provide 'neo-win)
+(provide 'term/neo-win)
+
+;;; neo-win.el ends here

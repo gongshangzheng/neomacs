@@ -1,0 +1,173 @@
+//! Shared UI menu/toolbar/popup item types.
+
+use strum::IntoStaticStr;
+
+pub use crate::menu::PopupMenuItem;
+
+/// A top-level menu bar item (e.g., "File", "Edit", "Tools").
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MenuBarItem {
+    pub index: u32,
+    pub label: String,
+    pub key: String,
+}
+
+/// Image backing for a toolbar item.
+///
+/// GNU Emacs keeps the parsed `:image` property as an image specification.
+/// The display protocol mirrors that shape by transporting the resolved image
+/// source, instead of replacing it with a frontend-private icon name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum ToolBarImageSource {
+    /// An ordinary GNU image source: the parsed `:image` file, or the GNU theme
+    /// asset when the GNU icon theme is selected.  GNU `compute_image_size`
+    /// semantics apply — the slot is a clamp, and the realized raster is never
+    /// enlarged past its scaled native extent.
+    GnuRaster { path: String },
+    /// A Neomacs chrome-owned vector (themed or custom icon directory).  A
+    /// vector has no meaningful native resolution, so it is realized at the
+    /// slot's exact physical size instead of being stretched from its authored
+    /// size.
+    ThemedVector { path: String },
+}
+
+impl ToolBarImageSource {
+    pub fn cache_key(&self) -> String {
+        match self {
+            Self::GnuRaster { path } => format!("gnu-raster:{path}"),
+            Self::ThemedVector { path } => format!("themed-vector:{path}"),
+        }
+    }
+
+    pub fn file_path(&self) -> Option<&str> {
+        match self {
+            Self::GnuRaster { path } | Self::ThemedVector { path } => Some(path),
+        }
+    }
+}
+
+/// GNU toolbar item type.  The C redisplay path stores this in
+/// `TOOL_BAR_ITEM_TYPE`.  Wrapping is a separate GNU slot
+/// (`TOOL_BAR_ITEM_WRAP`) and is represented by [`ToolBarItem::wrap`].
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr, serde::Serialize, serde::Deserialize,
+)]
+pub enum ToolBarItemType {
+    #[strum(to_string = "button")]
+    Button,
+    #[strum(to_string = "separator")]
+    Separator,
+    #[strum(to_string = ":radio")]
+    Radio,
+    #[strum(to_string = ":toggle")]
+    Toggle,
+}
+
+impl ToolBarItemType {
+    pub fn gnu_type_name(self) -> &'static str {
+        self.into()
+    }
+}
+
+/// Key event kind stored in a `tool-bar-map` entry (GNU `TOOL_BAR_ITEM_KEY`,
+/// `src/keyboard.c:7247, 9940`).
+///
+/// Symbol keys receive `A-C-H-M-S-s-` modifier prefixes on click and serve as
+/// fallback label text when caption is absent; non-symbol keys (such as
+/// character/integer events) pass through unmodified and do not generate a
+/// key-derived label.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ToolBarKeyKind {
+    #[default]
+    Symbol,
+    Fixnum(i64),
+}
+
+/// A single toolbar item.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ToolBarItem {
+    pub index: u32,
+    pub key: String,
+    #[serde(default)]
+    pub key_kind: ToolBarKeyKind,
+    pub image: Option<ToolBarImageSource>,
+    /// Original menu-item caption string (GNU `TOOL_BAR_ITEM_CAPTION`), used as
+    /// tooltip fallback when `:help` is nil (`src/nsmenu.m:1183-1185`).
+    #[serde(default)]
+    pub caption: String,
+    pub label: String,
+    pub help: String,
+    /// True when `TOOL_BAR_ITEM_HELP` is non-nil (including an explicit `:help ""`
+    /// string, which must NOT fall back to `caption` per `src/nsmenu.m:1184`).
+    #[serde(default)]
+    pub has_help: bool,
+    pub enabled: bool,
+    pub selected: bool,
+    pub item_type: ToolBarItemType,
+    pub wrap: bool,
+}
+
+impl ToolBarItem {
+    pub fn is_separator(&self) -> bool {
+        self.item_type == ToolBarItemType::Separator
+    }
+}
+
+/// A single tab bar item.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TabBarItem {
+    pub index: u32,
+    pub label: String,
+    pub help: String,
+    pub enabled: bool,
+    pub selected: bool,
+    pub is_separator: bool,
+}
+/// Application-level hide/unhide/activate action for macOS Nextstep commands
+/// (`ns-hide-emacs` / `ns-hide-others`, GNU Emacs `src/nsfns.m:2161-2201`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum NsApplicationHideAction {
+    /// Hide the entire Emacs application (`[NSApp hide: NSApp]`).
+    Hide,
+    /// Unhide Emacs if hidden (`[NSApp unhide: NSApp]`).
+    Unhide,
+    /// Unhide Emacs and make it the active application
+    /// (`[NSApp unhide: NSApp]` + `[NSApp activateIgnoringOtherApps: YES]`).
+    Activate,
+    /// Unhide Emacs and activate only its frontmost frame
+    /// (`[NSApp unhide: NSApp]` +
+    /// `[[NSRunningApplication currentApplication] activateWithOptions: ...]`).
+    ActivateFront,
+    /// Hide all applications other than Emacs
+    /// (`[NSApp hideOtherApplications: NSApp]`).
+    HideOthers,
+}
+
+/// Kind of macOS native file panel (`ns-read-file-name`, GNU `src/nsfns.m:1758-1883`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum NsFilePanelKind {
+    /// Save panel (`NSSavePanel`): `mustmatch` nil and `dir-only-p` nil.
+    Save,
+    /// Open file panel (`NSOpenPanel`, files only): `mustmatch` non-nil and `dir-only-p` nil.
+    OpenFile,
+    /// Open directory panel (`NSOpenPanel`, directories only): `dir-only-p` non-nil.
+    OpenDirectory,
+}
+
+/// Request payload for `ns-read-file-name` (`src/nsfns.m:1758-1883`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NsFilePanelRequest {
+    pub kind: NsFilePanelKind,
+    pub prompt: Option<String>,
+    pub directory: Option<String>,
+    pub initial_name: Option<String>,
+}
+
+/// Kind of modeless macOS native panel (`ns-popup-color-panel`, `ns-show-character-palette`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum NsPanelKind {
+    /// macOS color panel (`[NSApp orderFrontColorPanel: NSApp]`, GNU `src/nsfns.m:1705-1713`).
+    ColorPanel,
+    /// macOS character palette (`[NSApp orderFrontCharacterPalette: ...]`, GNU `src/nsfns.m:3745-3756`).
+    CharacterPalette,
+}

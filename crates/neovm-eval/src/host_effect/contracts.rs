@@ -1,0 +1,1840 @@
+//! Dormant host-effect boundary contracts; this module activates no host service.
+//!
+//! A registered reference names a control-owner record. The Green owner registry
+//! retains its RootBatch; this vocabulary owns no heap or materialization API.
+//! Family envelopes do not implement DisplayHost methods or activate routing.
+
+use std::marker::PhantomData;
+use std::num::NonZeroU64;
+use std::rc::Rc;
+use std::time::Instant;
+
+/// Evaluator-host confinement, distinct from process-main toolkit ownership.
+///
+/// There is deliberately no production constructor. An arbitrary Context,
+/// publisher, host trait object, or numeric thread identity is not mint proof.
+/// Future activation must supply the approved primary-owner provenance seam.
+pub struct HostAffinity {
+    _local: PhantomData<Rc<()>>,
+}
+
+impl std::fmt::Debug for HostAffinity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HostAffinity")
+            .finish_non_exhaustive()
+    }
+}
+
+static_assertions::assert_not_impl_any!(HostAffinity: Send, Sync, Clone, Copy, Default);
+static_assertions::assert_impl_all!(HostAffinity: std::fmt::Debug);
+
+macro_rules! identity {
+    ($($name:ident),+ $(,)?) => {$(
+        #[doc = "Opaque correlation identity; construction is reserved to its owner."]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(NonZeroU64);
+
+    )+};
+}
+
+identity!(
+    HostSessionId,
+    HostRequestId,
+    HostRequestGeneration,
+    RootRecordId,
+    OwnerContinuationId
+);
+
+macro_rules! owner_identity_constructor {
+    ($($name:ident),+ $(,)?) => {$(
+        impl $name {
+            /// Metadata issuance only; live record authority stays in its registry.
+            pub(crate) const fn from_owner_id(id: NonZeroU64) -> Self { Self(id) }
+        }
+    )+};
+}
+owner_identity_constructor!(
+    HostSessionId,
+    HostRequestId,
+    HostRequestGeneration,
+    RootRecordId
+);
+
+/// Metadata correlation for a parked host call, never execution or root authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct HostRequestKey {
+    session: HostSessionId,
+    request: HostRequestId,
+    generation: HostRequestGeneration,
+}
+
+impl HostRequestKey {
+    pub(crate) const fn from_owner_identity(
+        session: HostSessionId,
+        request: HostRequestId,
+        generation: HostRequestGeneration,
+    ) -> Self {
+        Self {
+            session,
+            request,
+            generation,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn for_test(request: NonZeroU64) -> Self {
+        Self::from_owner_identity(
+            HostSessionId::from_owner_id(NonZeroU64::MIN),
+            HostRequestId::from_owner_id(request),
+            HostRequestGeneration::from_owner_id(NonZeroU64::MIN),
+        )
+    }
+}
+
+mod sealed {
+    use super::{HostRequestGeneration, HostRequestId, HostSessionId};
+
+    /// Private-module identity shared by registered records and reply authority.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct RequestIdentity {
+        pub(super) session: HostSessionId,
+        pub(super) request: HostRequestId,
+        pub(super) generation: HostRequestGeneration,
+    }
+
+    pub trait Record {
+        const KIND: super::RecordKind;
+    }
+    pub trait Plan {}
+    pub trait Reply {
+        fn identity(&self) -> RequestIdentity;
+    }
+}
+
+use sealed::RequestIdentity;
+
+/// Closed record kinds; downstream code cannot admit arbitrary payload types.
+pub trait RegisteredRecord: sealed::Record + Send + Sync + 'static {}
+
+/// An opaque reference to an already registered, session-owned root record.
+///
+/// The invariant lifetime prevents references from escaping a scoped fixture
+/// or being reassociated with another session. This key is not root ownership:
+/// the control owner retains roots/backing until owner acknowledgement.
+pub struct RegisteredRootRef<'session, K: RegisteredRecord> {
+    binding: RequestIdentity,
+    record: RootRecordId,
+    _kind: PhantomData<fn() -> K>,
+    _session: PhantomData<fn(&'session ()) -> &'session ()>,
+}
+
+impl<K: RegisteredRecord> RegisteredRootRef<'_, K> {
+    pub fn session(&self) -> HostSessionId {
+        self.binding.session
+    }
+
+    pub fn request(&self) -> HostRequestId {
+        self.binding.request
+    }
+
+    pub fn record(&self) -> RootRecordId {
+        self.record
+    }
+
+    /// Only a registry holding the published batch may issue its metadata.
+    ///
+    /// # Safety
+    /// The owner must retain the matching record of kind K until restored-owner
+    /// acknowledgement, and validate all metadata before materialization.
+    pub(crate) unsafe fn from_registered(key: HostRequestKey, record: RootRecordId) -> Self {
+        Self {
+            binding: RequestIdentity {
+                session: key.session,
+                request: key.request,
+                generation: key.generation,
+            },
+            record,
+            _kind: PhantomData,
+            _session: PhantomData,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn matches(&self, key: HostRequestKey) -> bool {
+        self.binding.session == key.session
+            && self.binding.request == key.request
+            && self.binding.generation == key.generation
+    }
+
+    #[doc(hidden)]
+    pub fn kind(&self) -> RecordKind {
+        K::KIND
+    }
+}
+
+// Selection native vocabulary. It lives in this path-included file rather
+// than in the sibling `selection` module because the host-effect compile
+// fixtures include `contracts.rs` as a standalone crate, where a
+// `crate::host_effect` path does not resolve. `host_effect::selection`
+// re-exports these names for the production call sites.
+
+/// One selection host request, already converted from Lisp on the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionRequest {
+    /// `neomacs-clipboard-set`; `None` clears the clipboard.
+    ClipboardSet(Option<String>),
+    /// `neomacs-clipboard-get`.
+    ClipboardGet,
+    /// `neomacs-primary-selection-set`; `None` clears the selection.
+    PrimarySet(Option<String>),
+    /// `neomacs-primary-selection-get`.
+    PrimaryGet,
+    /// `neomacs-primary-selection-owner`.
+    PrimaryOwner,
+}
+
+/// The host's answer, converted back to Lisp by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionHostReply {
+    /// Both set primitives return nil.
+    Set,
+    /// `neomacs-clipboard-get`: nil when the host has no text.
+    Clipboard(Option<String>),
+    /// `neomacs-primary-selection-get`: nil when the host has no text.
+    Primary(Option<String>),
+    /// `neomacs-primary-selection-owner`: one of four symbols.
+    Owner(SelectionOwnerReply),
+    /// The host refused; the caller signals `(error MESSAGE)` exactly as the
+    /// direct body does.
+    HostError(String),
+}
+
+/// The four owner symbols `neomacs-primary-selection-owner` can return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionOwnerReply {
+    ThisProcess,
+    OtherProcess,
+    None,
+    Unknown,
+}
+
+/// The host half of a host-affine frontend event that a Green worker drained
+/// from the World's keyboard queue (S3b.1 class 8). The worker services the
+/// event in queue order and keeps its Lisp half (special-event handlers,
+/// redisplay marks); only this plain owned data crosses to the owner that
+/// holds the display host, which runs the host method and nothing else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayEventRequest {
+    /// `SystemFontsChanged`: the already-validated font names, as text.
+    SystemFonts {
+        monospace: Option<String>,
+        application: Option<String>,
+    },
+    /// `DisplayReset`: re-resolve renderer-resident media.
+    DisplayReset,
+    /// `ImageStateChanged` decode completion: image id and load attempt.
+    ImageDecodeCompleted { image: u32, attempt: u64 },
+    /// `ImageStateChanged` eviction: image id.
+    ImageEvicted { image: u32 },
+}
+
+/// The host's answer to a [`DisplayEventRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayEventReply {
+    /// Which system font roles changed (compared before the update).
+    SystemFontsChanged { monospace: bool, application: bool },
+    /// The host method ran.
+    Done,
+}
+
+/// A GUI frame's native-window property change from a Green worker (S3b.1
+/// class 2). The worker updates the Lisp frame model as main does; only
+/// this plain owned request crosses to the owner holding the display host,
+/// which runs the one host method. Frame ids are raw `FrameId` numbers; the
+/// alpha values travel as `f32::to_bits` so the vocabulary stays `Eq`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrameHostRequest {
+    Position {
+        frame: u64,
+        x: i32,
+        y: i32,
+    },
+    Undecorated {
+        frame: u64,
+        undecorated: bool,
+    },
+    PointerVisible {
+        frame: u64,
+        visible: bool,
+    },
+    Fullscreen {
+        frame: u64,
+        fullscreen: FrameFullscreenMode,
+    },
+    Visibility {
+        frame: u64,
+        visibility: FrameVisibilityMode,
+    },
+    ShowChild {
+        frame: u64,
+    },
+    RemoveChild {
+        frame: u64,
+    },
+    Focus {
+        frame: u64,
+        no_activate: bool,
+    },
+    FocusRedirects(Vec<(u64, Option<u64>)>),
+    Alpha {
+        frame: u64,
+        alpha_bits: [u32; 2],
+        limit_bits: u32,
+    },
+    /// A native resize (class 2b): the plain image of `GuiFrameHostRequest`.
+    Resize(GuiFrameResize),
+    /// `delete-frame`: release the frame's opacity state (class 3a).
+    RetireAlpha {
+        frame: u64,
+    },
+    /// `delete-frame`: destroy a top-level frame's native window.
+    Destroy {
+        frame: u64,
+    },
+    /// `x-open-connection`'s XRM-STRING.
+    SetResourceDatabase(String),
+    /// The toolkit instance NAME and CLASS for new native windows
+    /// (`x-resource-name` / `x-resource-class` at connection open).
+    SetWindowIdentity {
+        name: String,
+        class: String,
+    },
+    /// `modify-frame-parameters` `title` / `name`: set a top-level GUI frame's
+    /// native window title (GNU `src/xfns.c:2309-2390` `x_set_name` / `x_set_title`).
+    SetTitle {
+        frame: u64,
+        title_multibyte: bool,
+        title: Vec<u8>,
+    },
+    /// Resolve the host's graphical connection identity for DISPLAY (`None`:
+    /// its default); a refusal of the name is the host error (S3b.3 class 3a).
+    GraphicalConnectionIdentity {
+        display: Option<String>,
+    },
+    /// Atomically claim the host's single opening-frame slot (when
+    /// `claim_opening` is true and no other creator has claimed or adopted it)
+    /// and/or resolve initial GUI frame defaults (`GraphicalDisplayIdentity`,
+    /// startup font, default window dimensions) for opening or daemon
+    /// TTY-reopen frames (S3b.3 class 3b).
+    PrepareInitialGuiFrame {
+        claim_opening: bool,
+        need_defaults_if_not_claimed: bool,
+    },
+    /// Release a previously claimed opening-frame token if frame creation
+    /// aborts before realization (S3b.3 class 3b).
+    ReleaseOpeningGuiFrameClaim {
+        token: u64,
+    },
+    /// `x-create-frame`: realize a new top-level frame's native window
+    /// (class 3b).
+    Realize(GuiFrameResize),
+    /// `frame-after-make-frame` / `x-create-frame`: finish native GUI frame
+    /// creation on the display host (P1 M3/§2.3).
+    FinishGuiFrameCreation(GuiFrameResize),
+    /// A frame's size hints after its font changed.
+    GeometryHints {
+        frame: u64,
+        hints: [u32; 6],
+    },
+    /// Whether the host's opening GUI frame is still to be adopted.
+    OpeningFramePending,
+    /// Wait until the initial native window / renderer startup has finished
+    /// before starting a bounded `x-wait-for-event-timeout` resize wait.
+    WaitForInitialWindowReady,
+    /// The host's primary window size, if it has one.
+    PrimaryWindowSize,
+    /// `neomacs--effect-set` / `neomacs--effects-apply`: publish the updated
+    /// renderer `VisualConfig` snapshot to the display host (S3b.1 class 7b).
+    SetVisualConfig(Encoded<VisualConfigPayload>),
+    /// `neomacs-set-scroll-indicators`: toggle renderer scroll indicators
+    /// (S3b.1 class 7b).
+    SetScrollIndicators(bool),
+    /// `neomacs-set-extra-spacing`: set renderer extra line/letter spacing
+    /// (`f32::to_bits`, S3b.1 class 7b).
+    SetExtraSpacing {
+        line_spacing_bits: u32,
+        letter_spacing_bits: u32,
+    },
+    /// `neomacs-set-modifier-policy`: publish compiled NS modifier policy
+    /// (S3b.1 class 7b).
+    SetModifierPolicy(Encoded<ModifierPolicyPayload>),
+    /// `neomacs-surface-create`: allocate a GPU shader/pixel surface on the
+    /// display host (S3b.1 class 7b).
+    CreateShaderSurface(Encoded<ShaderSurfaceCreatePayload>),
+    /// `neomacs-surface-set-uniform`: update one uniform slot on a surface
+    /// (`f32::to_bits`, S3b.1 class 7b).
+    SetShaderSurfaceUniform {
+        id: u32,
+        name: String,
+        value_bits: [u32; 4],
+    },
+    /// `neomacs-surface-destroy`: free a surface's GPU objects on the display
+    /// host (e.g. from `neomacs-surface-attach`'s `kill-buffer-hook`, S3b.1
+    /// class 7b).
+    DestroyShaderSurface(u32),
+}
+
+impl FrameHostRequest {
+    /// Frame targeted by a mutation request, if any (excluding `Realize`,
+    /// `Destroy`, `RetireAlpha`, and `RemoveChild`, which either create or
+    /// tear down a frame). Used to detect frames deleted between mint and serve.
+    pub fn live_target_frame_id(&self) -> Option<u64> {
+        match self {
+            Self::Position { frame, .. }
+            | Self::Undecorated { frame, .. }
+            | Self::PointerVisible { frame, .. }
+            | Self::Fullscreen { frame, .. }
+            | Self::Visibility { frame, .. }
+            | Self::ShowChild { frame }
+            | Self::Focus { frame, .. }
+            | Self::Alpha { frame, .. }
+            | Self::SetTitle { frame, .. }
+            | Self::GeometryHints { frame, .. } => Some(*frame),
+            Self::Resize(resize) | Self::FinishGuiFrameCreation(resize) => Some(resize.frame),
+            Self::Realize(_)
+            | Self::Destroy { .. }
+            | Self::RetireAlpha { .. }
+            | Self::RemoveChild { .. }
+            | Self::FocusRedirects(_)
+            | Self::SetResourceDatabase(_)
+            | Self::SetWindowIdentity { .. }
+            | Self::GraphicalConnectionIdentity { .. }
+            | Self::PrepareInitialGuiFrame { .. }
+            | Self::ReleaseOpeningGuiFrameClaim { .. }
+            | Self::OpeningFramePending
+            | Self::WaitForInitialWindowReady
+            | Self::PrimaryWindowSize
+            | Self::SetVisualConfig(_)
+            | Self::SetScrollIndicators(_)
+            | Self::SetExtraSpacing { .. }
+            | Self::SetModifierPolicy(_)
+            | Self::CreateShaderSurface(_)
+            | Self::SetShaderSurfaceUniform { .. }
+            | Self::DestroyShaderSurface(_) => None,
+        }
+    }
+
+    /// See [`OwnedNativeData::defers_cancellation`].
+    pub fn defers_cancellation(&self) -> bool {
+        matches!(
+            self,
+            Self::RetireAlpha { .. }
+                | Self::Destroy { .. }
+                | Self::RemoveChild { .. }
+                | Self::FocusRedirects(_)
+                | Self::DestroyShaderSurface(_)
+                | Self::ReleaseOpeningGuiFrameClaim { .. }
+        )
+    }
+}
+
+/// The plain image of a native GUI frame resize request: the title as its
+/// Emacs bytes and multibyteness, the geometry hints as
+/// `[base_width, base_height, min_width, min_height, width_inc,
+/// height_inc]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiFrameResize {
+    pub frame: u64,
+    pub resize_request_id: Option<u64>,
+    pub width: u32,
+    pub height: u32,
+    pub title: Vec<u8>,
+    pub title_multibyte: bool,
+    pub geometry_hints: [u32; 6],
+    pub visibility: FrameVisibilityMode,
+    pub decorated: bool,
+    pub fullscreen: Option<FrameFullscreenMode>,
+    /// Opening-frame claim token proving this creator won the host's single
+    /// opening-frame slot (S3b.3 class 3b). `None` for ordinary new frames
+    /// and resizes.
+    pub opening_claim: Option<u64>,
+}
+
+/// GNU's fullscreen states, mirrored as plain data for the boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameFullscreenMode {
+    Windowed,
+    Fullboth,
+    Fullscreen,
+    Fullwidth,
+    Fullheight,
+    Maximized,
+}
+
+/// GNU's frame visibility states, mirrored as plain data for the boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameVisibilityMode {
+    Visible,
+    Iconified,
+    Invisible,
+}
+
+/// The host's initial GUI frame defaults crossing from Main's `DisplayHost`
+/// to a routed worker or parallel owner (S3b.3 class 3b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitialGuiDefaultsReply {
+    pub display: SharedHandle<GraphicalDisplayIdentityPayload>,
+    pub font: Encoded<FrameFontMatchPayload>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The host's single-arbiter answer to [`FrameHostRequest::PrepareInitialGuiFrame`]
+/// (S3b.3 class 3b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrepareInitialGuiFrameReply {
+    /// This creator atomically claimed the host's single opening-frame slot.
+    Claimed {
+        token: u64,
+        defaults: Option<InitialGuiDefaultsReply>,
+        primary_size: Option<(u32, u32)>,
+    },
+    /// Another creator already claimed or adopted the opening frame (or the
+    /// caller did not request a claim). `defaults` is populated only when
+    /// requested for a daemon TTY-reopen frame.
+    NotClaimed {
+        defaults: Option<InitialGuiDefaultsReply>,
+        primary_size: Option<(u32, u32)>,
+    },
+}
+
+/// The host's answer: done, or the host's error message, which the caller
+/// signals as `(error MESSAGE)` exactly as the direct body does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrameHostReply {
+    Done,
+    /// The answer to `GraphicalConnectionIdentity`: the connection's shared
+    /// native identity handle, or `None` when no connection is hosted.
+    ConnectionIdentity(Option<SharedHandle<GraphicalDisplayIdentityPayload>>),
+    /// The answer to `PrepareInitialGuiFrame`: whether this creator won the
+    /// single opening-frame claim plus any initial defaults.
+    InitialGuiFramePrepared(PrepareInitialGuiFrameReply),
+    /// The answer to `OpeningFramePending`.
+    Pending(bool),
+    /// The answer to `PrimaryWindowSize`: (width, height).
+    Size(Option<(u32, u32)>),
+    /// The answer to `CreateShaderSurface`: allocated surface id.
+    SurfaceId(u32),
+    /// The target frame was deleted between request mint and host service
+    /// (`PARALLEL-IN-HOSTED-r6` §2.5.2).
+    StaleFrame(u64),
+    HostError(String),
+}
+
+/// A typed, encoded payload for host replies whose values the std-only
+/// contract cannot name (S3b.1 class 1b: resolved fonts). The transport
+/// carries opaque bytes; the type parameter is a contract-local MARKER whose
+/// concrete value type and serde codec live in the evaluator
+/// (`host_effect::encoded`), so a request/reply mismatch fails to compile
+/// and no caller touches raw bytes. Construction and access are hidden.
+pub struct Encoded<P> {
+    bytes: Vec<u8>,
+    _payload: PhantomData<fn() -> P>,
+}
+
+impl<P> Encoded<P> {
+    #[doc(hidden)]
+    pub fn from_encoded_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            _payload: PhantomData,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn encoded_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl<P> Clone for Encoded<P> {
+    fn clone(&self) -> Self {
+        Self::from_encoded_bytes(self.bytes.clone())
+    }
+}
+
+impl<P> PartialEq for Encoded<P> {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl<P> Eq for Encoded<P> {}
+
+impl<P> std::fmt::Debug for Encoded<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Encoded")
+            .field("payload", &std::any::type_name::<P>())
+            .field("len", &self.bytes.len())
+            .finish()
+    }
+}
+
+trait ErasedSharedHandle: std::any::Any + Send + Sync {
+    fn as_any(&self) -> &dyn std::any::Any;
+    fn dyn_eq(&self, other: &dyn std::any::Any) -> bool;
+}
+
+impl<T: std::any::Any + Eq + Send + Sync + 'static> ErasedSharedHandle for T {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn dyn_eq(&self, other: &dyn std::any::Any) -> bool {
+        other.downcast_ref::<T>().is_some_and(|rhs| self == rhs)
+    }
+}
+
+/// A typed, opaque `Send + Sync` carrier for shared native identity handles
+/// (`Arc<...>`) that the std-only contract cannot name directly (S3b.3 3a/3b:
+/// `GraphicalDisplayIdentity`).
+///
+/// Unlike [`Encoded<P>`], which serde-serializes plain value snapshots,
+/// [`SharedHandle<P>`] preserves exact `Arc` pointer identity across the
+/// host-service boundary without allocating a global registry or copying
+/// shared atomic/lock state. Both constructor and downcast are `pub(super)`
+/// and restricted to the typed codec in `host_effect::encoded`, so external
+/// crates (and other `neovm-eval` modules) cannot forge handles, `!Send`/`!Sync`
+/// values fail to compile, `PartialEq` compares the inner identity value rather
+/// than the outer carrier `Arc`, and a downcast failure is surfaced as a typed
+/// host-protocol error rather than panicking in production.
+pub struct SharedHandle<P> {
+    inner: std::sync::Arc<dyn ErasedSharedHandle>,
+    _payload: PhantomData<fn() -> P>,
+}
+
+impl<P> SharedHandle<P> {
+    pub(super) fn from_typed<T: std::any::Any + Eq + Send + Sync + 'static>(value: T) -> Self {
+        Self {
+            inner: std::sync::Arc::new(value),
+            _payload: PhantomData,
+        }
+    }
+
+    pub(super) fn downcast_ref<T: std::any::Any + Send + Sync + 'static>(&self) -> Option<&T> {
+        self.inner.as_any().downcast_ref::<T>()
+    }
+}
+
+impl<P> Clone for SharedHandle<P> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: std::sync::Arc::clone(&self.inner),
+            _payload: PhantomData,
+        }
+    }
+}
+
+impl<P> PartialEq for SharedHandle<P> {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner.dyn_eq(other.inner.as_any())
+    }
+}
+
+impl<P> Eq for SharedHandle<P> {}
+
+impl<P> std::fmt::Debug for SharedHandle<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedHandle")
+            .field("payload", &std::any::type_name::<P>())
+            .finish()
+    }
+}
+
+/// Marker: a [`SharedHandle`] carrying `GraphicalDisplayIdentity` (S3b.3 3a/3b).
+#[derive(Debug)]
+pub enum GraphicalDisplayIdentityPayload {}
+
+/// Marker: an `Encoded` resolved font (`neomacs_display_protocol::font::
+/// ResolvedFont`).
+#[derive(Debug)]
+pub enum ResolvedFontPayload {}
+
+/// Marker: an `Encoded` `find-font`/`font-spec` match request.
+#[derive(Debug)]
+pub enum FontSpecRequestPayload {}
+
+/// Marker: an `Encoded` `find-font`/`font-spec` match.
+#[derive(Debug)]
+pub enum FontSpecMatchPayload {}
+
+/// Marker: an `Encoded` `font-info` entity metrics request.
+#[derive(Debug)]
+pub enum EntityMetricsRequestPayload {}
+
+/// Marker: `Encoded` `font-info` entity metrics.
+#[derive(Debug)]
+pub enum EntityMetricsPayload {}
+
+/// Marker: an `Encoded` character coverage request (one font).
+#[derive(Debug)]
+pub enum CoverageRequestPayload {}
+
+/// Marker: an exact opened font's unshaped glyph metrics request.
+#[derive(Debug)]
+pub enum GlyphMetricsRequestPayload {}
+
+/// Marker: an `Encoded` character font request (`font-at`,
+/// `internal-char-font`, `face-font`).
+#[derive(Debug)]
+pub enum CharFontRequestPayload {}
+
+/// Marker: an `Encoded` character font match.
+#[derive(Debug)]
+pub enum CharFontMatchPayload {}
+
+/// Marker: an `Encoded` frame-font request (`set-frame-font`, a face's
+/// `:font`, class 1b-iv).
+#[derive(Debug)]
+pub enum FrameFontRequestPayload {}
+
+/// Marker: an `Encoded` resolved frame font.
+#[derive(Debug)]
+pub enum FrameFontMatchPayload {}
+
+/// Marker: an `Encoded` opened font entity (`open-font`, class 1b-v).
+#[derive(Debug)]
+pub enum OpenedEntityPayload {}
+
+/// Marker: an `Encoded` font listing request (`list-fonts`, class 1c).
+#[derive(Debug)]
+pub enum FontListRequestPayload {}
+
+/// Marker: an `Encoded` font listing, unfiltered and untruncated.
+#[derive(Debug)]
+pub enum ListedFontsPayload {}
+
+/// Marker: an `Encoded` image resolve/lookup request plus size limit (S3b.1 class 4).
+#[derive(Debug)]
+pub enum ImageResolveRequestPayload {}
+
+/// Marker: an `Encoded` synchronous image resolution plus drained diagnostics (S3b.1 class 4).
+#[derive(Debug)]
+pub enum ImageSyncResolutionPayload {}
+
+/// Marker: an `Encoded` nonblocking image catalog lookup result (S3b.1 class 4).
+#[derive(Debug)]
+pub enum ImageLookupPayload {}
+
+/// Marker: an `Encoded` image cache/animation invalidation request (S3b.1 class 4).
+#[derive(Debug)]
+pub enum ImageInvalidationRequestPayload {}
+
+/// Marker: an `Encoded` popup menu presentation request (S3b.1 class 5).
+#[derive(Debug)]
+pub enum PopupMenuRequestPayload {}
+
+/// Marker: an `Encoded` tooltip presentation request (S3b.1 class 5).
+#[derive(Debug)]
+pub enum ShowTooltipRequestPayload {}
+
+/// Marker: an `Encoded` `VisualConfig` snapshot (S3b.1 class 7b).
+#[derive(Debug)]
+pub enum VisualConfigPayload {}
+
+/// Marker: an `Encoded` `ModifierPolicy` snapshot (S3b.1 class 7b).
+#[derive(Debug)]
+pub enum ModifierPolicyPayload {}
+
+/// Marker: an `Encoded` `ShaderSurfaceCreateRequest` (S3b.1 class 7b).
+#[derive(Debug)]
+pub enum ShaderSurfaceCreatePayload {}
+/// One GSUB/GPOS side of an OpenType capability: per script, langsyses
+/// (`None` = default) with their feature tags.
+pub type OtfSideRepr = Vec<(String, Vec<(Option<String>, Vec<String>)>)>;
+
+/// A renderer-owned face feature (`GraphicalFaceAttribute`) as plain data;
+/// an underline carries its GNU style code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphicalFaceAttributeRepr {
+    Foreground,
+    Background,
+    DistantForeground,
+    Stipple,
+    Underline(u8),
+    Overline,
+    StrikeThrough,
+    Box,
+    InverseVideo,
+    Extend,
+}
+
+/// A font's character coverage, as plain data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontCoverageRepr {
+    Present,
+    Absent,
+    NeedsOpening,
+}
+
+/// One encoded glyph and its integer logical-pixel driver metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FontGlyphMetricsRepr {
+    pub code: u32,
+    pub width: i64,
+    pub lbearing: i64,
+    pub rbearing: i64,
+    pub ascent: i64,
+    pub descent: i64,
+}
+
+/// A font catalog query from a Green worker (S3b.1 class 1a): plain owned
+/// data; the host answers from its font catalog and nothing else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FontHostRequest {
+    /// `font-get-system-font` (monospace) / `font-get-system-normal-font`.
+    SystemFont { monospace: bool },
+    /// `font-family-list` for frame FRAME.
+    ListFontFamilies { frame: u64 },
+    /// `clear-font-cache`'s host half.
+    ClearFontCache,
+    /// The pixel size the host opens SIZE at (`font-match-p` float sizes).
+    OpeningPixelSize(FontOpeningSizeRepr),
+    /// `find-font`/`font-spec` matching (class 1b).
+    ResolveForSpec(Encoded<FontSpecRequestPayload>),
+    /// `font-info` on an entity (class 1b-ii).
+    EntityMetrics(Encoded<EntityMetricsRequestPayload>),
+    /// The OpenType capability of font FILE, face INDEX.
+    OtfCapability { file: String, index: u32 },
+    /// Whether one font covers one character.
+    Coverage(Encoded<CoverageRequestPayload>),
+    /// `font-get-glyphs`: one batch on the exact opened font, without fallback.
+    GlyphMetrics(Encoded<GlyphMetricsRequestPayload>),
+    /// The font for one character of one face (class 1b-iii).
+    ResolveForChar(Encoded<CharFontRequestPayload>),
+    /// The font a frame or face font request opens (class 1b-iv).
+    ResolveFrameFont(Encoded<FrameFontRequestPayload>),
+    /// `open-font`'s point size as the frame's pixel operand (class 1b-v).
+    PointPixels { points_bits: u64 },
+    /// Whether the renderer supports every one of these face features
+    /// (`display-supports-face-attributes-p`).
+    SupportsFaceAttributes(Vec<GraphicalFaceAttributeRepr>),
+    /// `list-fonts` / `x-list-fonts`: every matching entity, sorted by the
+    /// request's PREFER; the caller filters and truncates (class 1c).
+    ListFonts(Encoded<FontListRequestPayload>),
+    /// `open-font`: open entity HANDLE at SIZE (class 1b-v).
+    OpenEntity {
+        frame: u64,
+        handle: Option<u32>,
+        size: FontOpeningSizeRepr,
+        reported_size: Option<i64>,
+    },
+}
+
+/// `FontOpeningSize` as plain data; scalars as `f64::to_bits`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontOpeningSizeRepr {
+    SmallestUsable,
+    Pixels(u32),
+    NamedDefault { frame_fontsize_bits: Option<u64> },
+    Points { size_bits: u64, dpi: Option<u32> },
+}
+
+/// The host's answer to a [`FontHostRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FontHostReply {
+    SystemFont(Option<String>),
+    /// Family names as Emacs bytes plus multibyteness.
+    Families(Vec<(Vec<u8>, bool)>),
+    Done,
+    PixelSize(Option<u32>),
+    /// The match for a `ResolveForSpec` request, if any.
+    SpecMatch(Option<Encoded<FontSpecMatchPayload>>),
+    /// The metrics for an `EntityMetrics` request, if any.
+    EntityMetrics(Option<Encoded<EntityMetricsPayload>>),
+    /// GSUB and GPOS, if the file has an OpenType capability.
+    Otf(Option<(OtfSideRepr, OtfSideRepr)>),
+    Coverage(FontCoverageRepr),
+    /// A missing glyph is a nil entry, distinct from a present zero-width glyph.
+    GlyphMetrics(Vec<Option<FontGlyphMetricsRepr>>),
+    /// The match for a `ResolveForChar` request, if any.
+    CharMatch(Option<Encoded<CharFontMatchPayload>>),
+    /// The font for a `ResolveFrameFont` request, if any.
+    FrameFont(Option<Encoded<FrameFontMatchPayload>>),
+    /// The pixel operand for a `PointPixels` request, if the frame has one.
+    PointPixels(Option<i64>),
+    /// The answer to `SupportsFaceAttributes`.
+    Supported(bool),
+    /// The entities for a `ListFonts` request.
+    Listed(Encoded<ListedFontsPayload>),
+    /// What an `OpenEntity` request opened, if anything.
+    OpenedEntity(Option<Encoded<OpenedEntityPayload>>),
+    HostError(String),
+}
+
+/// Application-level hide/unhide/activate action (`ns-hide-emacs` /
+/// `ns-hide-others`), mirrored as plain data for the host-service boundary.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NsHideActionRepr {
+    Hide,
+    Unhide,
+    Activate,
+    ActivateFront,
+    HideOthers,
+}
+
+/// Kind of macOS native file panel (`ns-read-file-name`), mirrored as plain data.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NsFilePanelKindRepr {
+    Save,
+    OpenFile,
+    OpenDirectory,
+}
+
+/// Plain-data request payload for `ns-read-file-name`.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NsFilePanelRequestRepr {
+    pub kind: NsFilePanelKindRepr,
+    pub prompt: Option<String>,
+    pub directory: Option<String>,
+    pub initial_name: Option<String>,
+}
+
+/// Kind of modeless macOS panel (`ns-popup-color-panel`, `ns-show-character-palette`),
+/// mirrored as plain data.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NsPanelKindRepr {
+    ColorPanel,
+    CharacterPalette,
+}
+
+/// A platform resource or macOS AppKit query/action from a Green worker
+/// (S3b.1 class 6): plain owned data; the host runs the single platform method
+/// and nothing else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlatformHostRequest {
+    /// `x-get-resource` (`GuiResourceQuery`).
+    GuiResource {
+        name: String,
+        class: String,
+        inhibit_native: bool,
+    },
+    /// `ns-get-resource` (macOS defaults database read).
+    #[cfg(target_os = "macos")]
+    NsGetResource { name: String },
+    /// `ns-set-resource` (macOS defaults database write/remove).
+    #[cfg(target_os = "macos")]
+    NsSetResource { name: String, value: Option<String> },
+    /// `ns-hide-others` / `ns-hide-emacs`.
+    #[cfg(target_os = "macos")]
+    NsHideApplication(NsHideActionRepr),
+    /// `ns-read-file-name`.
+    #[cfg(target_os = "macos")]
+    NsReadFileName(NsFilePanelRequestRepr),
+    /// `ns-popup-color-panel` / `ns-show-character-palette`.
+    #[cfg(target_os = "macos")]
+    NsShowPanel(NsPanelKindRepr),
+}
+
+/// The host's answer to a [`PlatformHostRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlatformHostReply {
+    /// Resource value for `x-get-resource` or `ns-get-resource`.
+    Resource(Option<String>),
+    /// Selected path (or `None` on cancel) for `ns-read-file-name`.
+    #[cfg(target_os = "macos")]
+    FileName(Option<String>),
+    /// The host command completed.
+    #[cfg(target_os = "macos")]
+    Done,
+    /// The host refused; the caller signals `(error MESSAGE)` exactly as the
+    /// direct body does.
+    #[cfg(target_os = "macos")]
+    HostError(String),
+}
+
+/// An image host query or cache invalidation from a Green worker (S3b.1 class 4):
+/// plain owned data; the host answers from its `DisplayHost` / `ImageCatalog`
+/// and nothing else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageHostRequest {
+    /// Synchronous image resolve (`image-size`, `image-mask-p`, `image-metadata`,
+    /// `neomacs-image-extent`) plus atomic drain of pending image diagnostics.
+    ResolveSync(Encoded<ImageResolveRequestPayload>),
+    /// Nonblocking image catalog lookup (`image_element_extent` in `xdisp`).
+    LookupCatalog(Encoded<ImageResolveRequestPayload>),
+    /// Atomic image cache and/or animation-cache invalidation (`image-flush`,
+    /// `clear-image-cache`).
+    InvalidateCache(Encoded<ImageInvalidationRequestPayload>),
+    /// Resident image cache bytes (`image-cache-size`).
+    CacheSizeBytes,
+}
+
+/// The host's answer to an [`ImageHostRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageHostReply {
+    /// Result of `ResolveSync`: the resolution plus any diagnostics drained from
+    /// the image catalog immediately after `resolve_image_sync`.
+    ResolvedSync(Encoded<ImageSyncResolutionPayload>),
+    /// Result of `LookupCatalog`: `None` when the display host has no image
+    /// catalog, or `Some(lookup)` when it answered.
+    CatalogLookup(Option<Encoded<ImageLookupPayload>>),
+    /// Result of `InvalidateCache`: whether the display host had an image
+    /// catalog and whether any cache entry changed.
+    Invalidated { has_catalog: bool, changed: bool },
+    /// Result of `CacheSizeBytes`.
+    CacheSizeBytes(i64),
+    /// Host-side refusal or wire-codec error; mapped on the requesting owner to
+    /// `(error MESSAGE)`.
+    HostError(String),
+}
+
+/// A popup, dialog, or tooltip host call from a Green worker (S3b.1 class 5):
+/// plain owned data; the host runs its non-blocking popup/tooltip method and
+/// nothing else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PopupHostRequest {
+    /// `popup_menu_visible_rows`: viewport row cap for popup at `(x, y)`.
+    PopupMenuVisibleRows {
+        x_bits: u32,
+        y_bits: u32,
+        entry_count: usize,
+    },
+    /// `owns_native_menu_tooltips`: whether the host renders native menu tooltips.
+    OwnsNativeMenuTooltips,
+    /// `show_popup_menu`: present or update a native popup menu / dialog.
+    ShowPopupMenu(Encoded<PopupMenuRequestPayload>),
+    /// `hide_popup_menu`: dismiss a native popup menu / dialog revision.
+    HidePopupMenu { session: u64, revision: u64 },
+    /// `show_tooltip`: present a tooltip on frame `frame`.
+    ShowTooltip {
+        frame: u64,
+        request: Encoded<ShowTooltipRequestPayload>,
+    },
+    /// `hide_tooltip`: dismiss any active tooltip.
+    HideTooltip,
+    /// `tooltip_generation`: current native tooltip invalidation generation.
+    TooltipGeneration,
+}
+
+/// The host's answer to a [`PopupHostRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PopupHostReply {
+    VisibleRows(Option<usize>),
+    OwnsNativeMenuTooltips(bool),
+    Done,
+    Hidden(bool),
+    TooltipGeneration(Option<u64>),
+    HostError(String),
+}
+
+/// A webkit xwidget lifecycle or interaction host call from a Green worker
+/// (S3b.1 xwidget routing): plain owned data; the host runs the single
+/// xwidget method and nothing else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XwidgetHostRequest {
+    CreateWebkit {
+        id: u32,
+        width: u32,
+        height: u32,
+    },
+    DestroyWebkit {
+        id: u32,
+    },
+    ResizeWebkit {
+        id: u32,
+        width: u32,
+        height: u32,
+    },
+    LoadWebkitUri {
+        id: u32,
+        uri: Vec<u8>,
+        uri_multibyte: bool,
+    },
+    ExecuteWebkitScript {
+        id: u32,
+        request: u64,
+        script: Vec<u8>,
+        script_multibyte: bool,
+    },
+}
+
+impl XwidgetHostRequest {
+    /// GNU `Fkill_xwidget` runs `block_input (); kill_xwidget (xw); unblock_input ();`
+    /// with no `QUIT` (`src/xwidget.c:3714-3731`). Deferring cancellation ensures
+    /// the native webview release runs once instead of leaking on a concurrent
+    /// quit or `thread-signal`.
+    pub fn defers_cancellation(&self) -> bool {
+        matches!(self, Self::DestroyWebkit { .. })
+    }
+}
+
+/// The host's answer to an [`XwidgetHostRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XwidgetHostReply {
+    Done,
+    HostError(String),
+}
+
+/// Closed main-Context job request (S3b.3).
+///
+/// Unlike a host hop (served before owner restoration with only
+/// `&mut dyn DisplayHost`), a `MainJobRequest` runs on main AFTER main restores
+/// its owner (`&mut Context`) at its next restorable park turn. Every variant
+/// carries plain Send data only (no Lisp `Value`, no closure, no escape hatch)
+/// and has one fixed main-side executor function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MainJobRequest {
+    /// S3b.3 case 3c: open a new TTY terminal host on main with its restored
+    /// Context, allocate a fresh monotonic terminal ID, install the terminal
+    /// into the World-carried terminal manager, and run any deferred batch
+    /// redisplay installer.
+    OpenTty {
+        frame_id: u64,
+        device: String,
+        terminal_type: String,
+    },
+    /// Test-only job for S3b.3 mechanism rows (4-8); never compiled into
+    /// production binaries.
+    #[cfg(any(test, feature = "test-support"))]
+    TestProbe(MainJobTestProbe),
+}
+
+/// Outcome of [`MainJobRequest::OpenTty`] on main's restored Context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenTtyMainJobOutcome {
+    /// Opened and installed a new TTY host on `terminal_id` (allocated
+    /// monotonically on main inside the job, matching GNU `create_terminal`).
+    ///
+    /// Carries `erase_char` back so the requesting thread publishes
+    /// `tty-erase-char` in its own dynamic binding environment (F9: never
+    /// mutates main's active `let` bindings while serving a worker's job).
+    Opened {
+        terminal_id: u64,
+        columns: u32,
+        rows: u32,
+        erase_char: u8,
+    },
+    /// Main's terminal manager already had an active termcap terminal for
+    /// `device` (GNU `get_named_terminal`); caller should discard its unused
+    /// draft frame and create a frame on `terminal_id` instead.
+    ExistingTerminal { terminal_id: u64 },
+}
+
+/// Test-only probe requests for S3b.3 Step 1 mechanism verification.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MainJobTestProbe {
+    /// Set a Lisp flag on main's restored Context and return its tag.
+    SetFlag { tag: u64 },
+    /// Append a tag string to main's `neovm--main-job-order` Lisp list.
+    RecordOrder { tag: String },
+    /// Allocate a fresh heap Lisp value on main's Context, register it in the
+    /// World host-call root slot keyed by this job, and return its handle.
+    AllocateRootedValue { payload: String },
+    /// Probe `inhibit-quit` binding and confirm `maybe_quit()` does not
+    /// consume main's pending `quit-flag` inside a `MainJob` body (N2).
+    ProbeInhibitQuit,
+    /// Attempt to park via both `green_yield` and `park_world_seat_with_roots`
+    /// inside a `MainJob` body and report whether both were refused (N6).
+    ProbeParkRefusal,
+    /// Run `gc_collect_exact_flow()` AND an allocation loop past `gc-cons-threshold`
+    /// inside a `MainJob` body (F1 — verifies GC works with an open parallel era).
+    ProbeEraGc,
+    /// Exercise `ActiveWorldSeat::from_active_green_seat` -> `try_switch_out` ->
+    /// `try_exit` AND `ParkedWorldSeat::park_seated` inside a `MainJob` body
+    /// under an open parallel era (D8 — verifies every seat-switch refusal arm
+    /// returns `WorldSeatRefusal::MainJobActive` without aborting).
+    ProbeWorldSeatRefusals,
+    /// Attempt `Context::register_main_job_result` against another owner's live
+    /// `Published` host record key while this `MainJob` is active (F7).
+    ProbeForeignKeyRegistration { foreign_key: HostRequestKey },
+    /// Pin main's `ReturnMainJob` re-park (`finish_retained_parked_roots`) so
+    /// `green_park_impl` hits `abort_main_job_repark!` cleanly (F6 / N1).
+    FailRepark,
+    /// While executing on main (`ServicePhase::Serving`), call
+    /// `(thread-signal neovm--f8-target 'error '("during-serving"))` and then
+    /// complete normally with `FlagSet` (F8 in-flight `Serving` contract).
+    SignalTargetDuringServing { tag: u64 },
+}
+
+/// Closed reply to a [`MainJobRequest`] (S3b.3).
+#[derive(Debug, PartialEq, Eq)]
+pub enum MainJobReply {
+    OpenTty(Result<OpenTtyMainJobOutcome, String>),
+    #[cfg(any(test, feature = "test-support"))]
+    TestProbe(MainJobTestReply),
+}
+
+/// Test-only probe replies for S3b.3 Step 1 mechanism verification.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, PartialEq, Eq)]
+pub enum MainJobTestReply {
+    FlagSet {
+        tag: u64,
+        on_main_thread: bool,
+    },
+    OrderRecorded,
+    RootedValue {
+        result: RootedMainJobResult,
+    },
+    InhibitQuitProbed {
+        inhibit_quit_t: bool,
+        maybe_quit_ok: bool,
+        quit_flag_still_t: bool,
+    },
+    ParkRefusalProbed {
+        green_park_refused: bool,
+        world_seat_park_refused: bool,
+    },
+    EraGcProbed {
+        exact_gc_ok: bool,
+        alloc_loop_ok: bool,
+        gcs_done_before: i64,
+        gcs_done_after: i64,
+    },
+    WorldSeatRefusalsProbed {
+        try_switch_out_refused: bool,
+        try_exit_refused: bool,
+        park_seated_refused: bool,
+        park_roots_refused: bool,
+        green_park_refused: bool,
+    },
+    ForeignKeyRegistrationProbed {
+        foreign_refused: bool,
+    },
+    ReparkPinned,
+}
+
+/// Small closed native-owned vocabulary, without a generic Send escape hatch.
+///
+/// Method-specific units and validation belong to the later owned adapters;
+/// these envelopes make no claim that arbitrary bytes implement a host method.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OwnedNativeData {
+    None,
+    Text(String),
+    Bytes(Vec<u8>),
+    Truth(NativeTruth),
+    /// A selection request, already converted by the calling Lisp thread.
+    SelectionRequest(SelectionRequest),
+    /// A selection reply, converted back by the requesting Lisp thread.
+    SelectionReply(SelectionHostReply),
+    /// A host-affine frontend event's host half (S3b.1 class 8).
+    DisplayEventRequest(DisplayEventRequest),
+    /// Its reply.
+    DisplayEventReply(DisplayEventReply),
+    /// A frame native-window change (S3b.1 class 2).
+    FrameHostRequest(FrameHostRequest),
+    /// Its reply.
+    FrameHostReply(FrameHostReply),
+    /// A font catalog query (S3b.1 class 1).
+    FontHostRequest(FontHostRequest),
+    /// Its reply.
+    FontHostReply(FontHostReply),
+    /// A platform resource or macOS AppKit query/action (S3b.1 class 6).
+    PlatformHostRequest(PlatformHostRequest),
+    /// Its reply.
+    PlatformHostReply(PlatformHostReply),
+    /// An image host query or cache invalidation (S3b.1 class 4).
+    ImageHostRequest(ImageHostRequest),
+    /// Its reply.
+    ImageHostReply(ImageHostReply),
+    /// A popup, dialog, or tooltip host call (S3b.1 class 5).
+    PopupHostRequest(PopupHostRequest),
+    /// Its reply.
+    PopupHostReply(PopupHostReply),
+    /// A webkit xwidget lifecycle or interaction host call (S3b.1 xwidget follow-up).
+    XwidgetHostRequest(XwidgetHostRequest),
+    /// Its reply.
+    XwidgetHostReply(XwidgetHostReply),
+    /// A main-Context job request (S3b.3).
+    MainJobRequest(MainJobRequest),
+    /// Its reply.
+    MainJobReply(MainJobReply),
+}
+
+impl OwnedNativeData {
+    /// Whether this request is uncancellable for live-owner Lisp cancellations
+    /// (`CancelReason::TargetQuit` and `CancelReason::TargetSignal`): a quit or
+    /// `thread-signal` that arrives before it is served does not suppress it;
+    /// the native / main-Context work runs exactly once, settles
+    /// `CompletedAfterCancellation { outcome, cancellation }`, and the
+    /// requester delivers the quit or signal afterward.
+    ///
+    /// GNU runs these native releases with no `QUIT` and under the global lock
+    /// (`delete_frame`'s native release and focus-redirect sync in `frame.c`;
+    /// `kill-xwidget`'s native release in `xwidget.c`). Every `MainJobRequest`
+    /// (S3b.3 §2.4) also defers cancellation so neither a half-opened tty nor a
+    /// half-initialized terminal is ever left behind.
+    pub fn defers_cancellation(&self) -> bool {
+        matches!(self, Self::FrameHostRequest(request) if request.defers_cancellation())
+            || matches!(self, Self::XwidgetHostRequest(request) if request.defers_cancellation())
+            || matches!(self, Self::MainJobRequest(_))
+    }
+
+    /// Whether this payload is a main-Context job (S3b.3) that must run on
+    /// main AFTER owner restoration rather than inside a native ServiceTurn.
+    pub fn is_main_job(&self) -> bool {
+        matches!(self, Self::MainJobRequest(_))
+    }
+}
+
+/// A native truth result has explicit meaning at the owned boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeTruth {
+    False,
+    True,
+}
+
+/// One absolute deadline survives every service/owner transport hop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadDeadline {
+    Immediate,
+    At(Instant),
+    Unbounded,
+}
+
+/// Only the declared family plans implement this request/reply association.
+pub trait HostPlan<'session>: sealed::Plan + Send + 'session {
+    type Reply: HostReply<'session>;
+}
+
+/// Only closed reply families can inhabit reply ports and terminal results.
+pub trait HostReply<'session>: sealed::Reply + Send + 'session {}
+
+macro_rules! families {
+    ($(($family:ident, $plan:ident, $reply:ident, $input:ident, $output:ident)),+ $(,)?) => {
+        /// Closed record vocabulary shared with the root-retaining owner.
+        mod record_kind {
+            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            pub enum RecordKind {
+                $($input, $output,)+ Condition, ThreadSignal,
+                RedisplayStepArguments, RedisplayStepResult,
+                DisplayQueryStepArguments, DisplayQueryStepResult,
+                FontStepArguments, FontStepResult,
+                SelectionStepArguments, SelectionStepResult,
+                CallbackStepArguments, CallbackStepResult,
+                RestoreStepArguments, RestoreStepResult,
+                OwnerExecutionFrame, OwnerRestoreFrame,
+                OwnerSignalFlow, OwnerThrowFlow, OwnerBlockedFlow, OwnerShutdownFlow,
+                MainJobResult,
+            }
+        }
+        pub(crate) use record_kind::RecordKind;
+        $(
+            #[doc = "Registered owner-prepared argument record kind."]
+            pub enum $input {}
+            impl sealed::Record for $input { const KIND: RecordKind = RecordKind::$input; }
+            impl RegisteredRecord for $input {}
+
+            #[doc = "Registered owner-completed result record kind."]
+            pub enum $output {}
+            impl sealed::Record for $output { const KIND: RecordKind = RecordKind::$output; }
+            impl RegisteredRecord for $output {}
+
+            #[doc = "Dormant family envelope, not an implementation of its host methods."]
+            pub struct $plan<'session> {
+                native: OwnedNativeData,
+                record: RegisteredRootRef<'session, $input>,
+            }
+
+            impl<'session> $plan<'session> {
+                pub fn native(&self) -> &OwnedNativeData { &self.native }
+                pub fn record(&self) -> &RegisteredRootRef<'session, $input> { &self.record }
+                pub(crate) fn from_registered(native: OwnedNativeData, record: RegisteredRootRef<'session, $input>) -> Self { Self { native, record } }
+                #[doc(hidden)]
+                pub fn submit(self) -> Submitted<'session, Self> {
+                    let binding = self.record.binding;
+                    Submitted { plan: self, port: ReplyPort { binding, _reply: PhantomData, _session: PhantomData } }
+                }
+            }
+
+            impl sealed::Plan for $plan<'_> {}
+            impl<'session> HostPlan<'session> for $plan<'session> {
+                type Reply = $reply<'session>;
+            }
+
+            #[doc = "Owned native reply plus an opaque registered owner-result reference."]
+            pub struct $reply<'session> {
+                native: OwnedNativeData,
+                record: RegisteredRootRef<'session, $output>,
+            }
+
+            impl<'session> $reply<'session> {
+                pub fn native(&self) -> &OwnedNativeData { &self.native }
+                pub fn record(&self) -> &RegisteredRootRef<'session, $output> { &self.record }
+                pub(crate) fn from_registered(native: OwnedNativeData, record: RegisteredRootRef<'session, $output>) -> Self { Self { native, record } }
+            }
+
+            impl sealed::Reply for $reply<'_> {
+                fn identity(&self) -> RequestIdentity { self.record.binding }
+            }
+            impl<'session> HostReply<'session> for $reply<'session> {}
+        )+
+
+        /// Closed effect-family vocabulary; individual native adapters are not activated.
+        pub enum HostRequest<'session> {
+            $($family(Submitted<'session, $plan<'session>>),)+
+        }
+
+        /// The response family is determined by the matching sealed request plan.
+        pub enum HostResponse<'session> {
+            $($family(TerminalResponse<'session, $reply<'session>>),)+
+        }
+    };
+}
+
+families!(
+    (
+        Message,
+        MessagePlan,
+        MessageReply,
+        MessageArguments,
+        MessageResult
+    ),
+    (
+        Redisplay,
+        RedisplayPlan,
+        RedisplayReply,
+        RedisplayArguments,
+        RedisplayResult
+    ),
+    (
+        GuiFrame,
+        GuiFramePlan,
+        GuiFrameReply,
+        GuiFrameArguments,
+        GuiFrameResult
+    ),
+    (
+        DisplayQuery,
+        DisplayQueryPlan,
+        DisplayQueryReply,
+        DisplayQueryArguments,
+        DisplayQueryResult
+    ),
+    (Font, FontPlan, FontReply, FontArguments, FontResult),
+    (Image, ImagePlan, ImageReply, ImageArguments, ImageResult),
+    (
+        Selection,
+        SelectionPlan,
+        SelectionReply,
+        SelectionArguments,
+        SelectionResult
+    ),
+    (Input, InputPlan, InputReply, InputArguments, InputResult),
+    (
+        Terminal,
+        TerminalPlan,
+        TerminalReply,
+        TerminalArguments,
+        TerminalResult
+    ),
+    (
+        NativeResource,
+        NativeResourcePlan,
+        NativeResourceReply,
+        NativeResourceArguments,
+        NativeResourceResult
+    ),
+    (Menu, MenuPlan, MenuReply, MenuArguments, MenuResult),
+    (Video, VideoPlan, VideoReply, VideoArguments, VideoResult),
+    (
+        WebKit,
+        WebKitPlan,
+        WebKitReply,
+        WebKitArguments,
+        WebKitResult
+    ),
+    (
+        Shader,
+        ShaderPlan,
+        ShaderReply,
+        ShaderArguments,
+        ShaderResult
+    ),
+    (
+        VisualConfig,
+        VisualConfigPlan,
+        VisualConfigReply,
+        VisualConfigArguments,
+        VisualConfigResult
+    ),
+    (
+        Callback,
+        CallbackPlan,
+        CallbackReply,
+        CallbackArguments,
+        CallbackResult
+    ),
+);
+
+// Intermediate records belong to the existing parent request. They neither
+// create a terminal callback RPC nor grant native code heap access.
+macro_rules! owner_step_records {
+    ($(($record:ident, $kind:ident)),+ $(,)?) => {$ (
+        #[doc = "Sealed registered owner-continuation payload; no public root mint."]
+        pub enum $record {}
+        impl sealed::Record for $record {
+            const KIND: RecordKind = RecordKind::$kind;
+        }
+        impl RegisteredRecord for $record {}
+    )+};
+}
+
+owner_step_records!(
+    (RedisplayStepArguments, RedisplayStepArguments),
+    (RedisplayStepResult, RedisplayStepResult),
+    (DisplayQueryStepArguments, DisplayQueryStepArguments),
+    (DisplayQueryStepResult, DisplayQueryStepResult),
+    (FontStepArguments, FontStepArguments),
+    (FontStepResult, FontStepResult),
+    (SelectionStepArguments, SelectionStepArguments),
+    (SelectionStepResult, SelectionStepResult),
+    (CallbackStepArguments, CallbackStepArguments),
+    (CallbackStepResult, CallbackStepResult),
+    (RestoreStepArguments, RestoreStepArguments),
+    (RestoreStepResult, RestoreStepResult),
+    (OwnerExecutionFrameRecord, OwnerExecutionFrame),
+    (OwnerRestoreFrameRecord, OwnerRestoreFrame),
+    (OwnerSignalFlowRecord, OwnerSignalFlow),
+    (OwnerThrowFlowRecord, OwnerThrowFlow),
+    (OwnerBlockedFlowRecord, OwnerBlockedFlow),
+    (OwnerShutdownFlowRecord, OwnerShutdownFlow),
+);
+
+/// Error payload identity; the symbol/data remain in the registered control record.
+pub enum ConditionRecord {}
+impl sealed::Record for ConditionRecord {
+    const KIND: RecordKind = RecordKind::Condition;
+}
+impl RegisteredRecord for ConditionRecord {}
+
+/// Target-local thread signal identity, not a cross-thread Flow or raw Value.
+pub enum ThreadSignalRecord {}
+impl sealed::Record for ThreadSignalRecord {
+    const KIND: RecordKind = RecordKind::ThreadSignal;
+}
+impl RegisteredRecord for ThreadSignalRecord {}
+
+/// Result value(s) allocated on main's restored Context for a MainJob (S3b.3).
+pub enum MainJobResultRecord {}
+impl sealed::Record for MainJobResultRecord {
+    const KIND: RecordKind = RecordKind::MainJobResult;
+}
+impl RegisteredRecord for MainJobResultRecord {}
+
+pub struct RootedCondition<'session>(RegisteredRootRef<'session, ConditionRecord>);
+pub struct RootedThreadSignal<'session>(RegisteredRootRef<'session, ThreadSignalRecord>);
+
+/// World-rooted handle for a Value result produced by a main-Context job.
+/// Carries metadata only (`Send`, `!Copy`, `!Clone`); only `HostRegistry`
+/// can mint it and only the restored requesting owner can read it before
+/// acknowledging and retiring the slot.
+pub struct RootedMainJobResult(RegisteredRootRef<'static, MainJobResultRecord>);
+
+impl std::fmt::Debug for RootedMainJobResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RootedMainJobResult")
+            .field("session", &self.0.session())
+            .field("request", &self.0.request())
+            .field("record", &self.0.record())
+            .finish()
+    }
+}
+
+impl PartialEq for RootedMainJobResult {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.binding == other.0.binding && self.0.record == other.0.record
+    }
+}
+
+impl Eq for RootedMainJobResult {}
+
+impl RootedMainJobResult {
+    pub(crate) fn from_registered(record: RegisteredRootRef<'static, MainJobResultRecord>) -> Self {
+        Self(record)
+    }
+
+    pub fn record(&self) -> &RegisteredRootRef<'static, MainJobResultRecord> {
+        &self.0
+    }
+}
+
+impl<'session> RootedCondition<'session> {
+    pub(crate) fn from_registered(record: RegisteredRootRef<'session, ConditionRecord>) -> Self {
+        Self(record)
+    }
+    pub fn record(&self) -> &RegisteredRootRef<'session, ConditionRecord> {
+        &self.0
+    }
+}
+
+impl<'session> RootedThreadSignal<'session> {
+    pub(crate) fn from_registered(record: RegisteredRootRef<'session, ThreadSignalRecord>) -> Self {
+        Self(record)
+    }
+    pub fn record(&self) -> &RegisteredRootRef<'session, ThreadSignalRecord> {
+        &self.0
+    }
+}
+
+/// Recoverable closure is distinct from process shutdown and native effect rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostClosure {
+    Closed,
+    Replaced,
+}
+
+pub enum HostResult<'session, R: HostReply<'session>> {
+    Returned(R),
+    LispError(RootedCondition<'session>),
+    Interrupted(RootedThreadSignal<'session>),
+    Closed(HostClosure),
+}
+
+impl<'session, R: HostReply<'session>> HostResult<'session, R> {
+    #[doc(hidden)]
+    pub fn binding(&self) -> Option<RequestIdentity> {
+        match self {
+            Self::Returned(reply) => Some(sealed::Reply::identity(reply)),
+            Self::LispError(error) => Some(error.0.binding),
+            Self::Interrupted(signal) => Some(signal.0.binding),
+            Self::Closed(_) => None,
+        }
+    }
+}
+
+/// A published envelope cannot be constructed from arbitrary IDs or payloads.
+pub struct Submitted<'session, P: HostPlan<'session>> {
+    plan: P,
+    port: ReplyPort<'session, P::Reply>,
+}
+
+impl<'session, P: HostPlan<'session>> Submitted<'session, P> {
+    pub fn into_parts(self) -> (P, ReplyPort<'session, P::Reply>) {
+        (self.plan, self.port)
+    }
+}
+
+/// Linear terminal-reply authority, privately bound to one session/request.
+///
+/// No channel or Drop-side action is hidden here. Terminal settlement is not
+/// owner acknowledgement, so consuming this port cannot retire root records.
+#[must_use = "a reply authority must be settled by its service/lifecycle owner"]
+pub struct ReplyPort<'session, R: HostReply<'session>> {
+    binding: RequestIdentity,
+    _reply: PhantomData<fn(R) -> R>,
+    _session: PhantomData<fn(&'session ()) -> &'session ()>,
+}
+
+impl<'session, R: HostReply<'session>> ReplyPort<'session, R> {
+    /// Validate erased transport correlation before accepting terminal settlement.
+    /// A rejection retains both obligations so neither port nor payload is lost.
+    #[cold]
+    #[inline(never)]
+    pub fn complete(
+        self,
+        result: HostResult<'session, R>,
+    ) -> Result<TerminalResponse<'session, R>, RejectedReply<'session, R>> {
+        if let Some(binding) = result.binding()
+            && binding != self.binding
+        {
+            return Err(RejectedReply { port: self, result });
+        }
+        Ok(TerminalResponse {
+            binding: self.binding,
+            result,
+        })
+    }
+}
+
+/// A mismatched reply retains its original identity and the unconsumed port.
+#[must_use = "recover both the reply authority and rejected payload"]
+pub struct RejectedReply<'session, R: HostReply<'session>> {
+    port: ReplyPort<'session, R>,
+    result: HostResult<'session, R>,
+}
+
+impl<'session, R: HostReply<'session>> RejectedReply<'session, R> {
+    pub fn into_parts(self) -> (ReplyPort<'session, R>, HostResult<'session, R>) {
+        (self.port, self.result)
+    }
+}
+
+impl<'session, R: HostReply<'session>> std::fmt::Debug for RejectedReply<'session, R> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RejectedReply")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Owned terminal result; no conversion to a local Lisp value is exposed.
+#[must_use = "terminal settlement must reach its owner acknowledgement boundary"]
+pub struct TerminalResponse<'session, R: HostReply<'session>> {
+    binding: RequestIdentity,
+    result: HostResult<'session, R>,
+}
+
+impl<'session, R: HostReply<'session>> TerminalResponse<'session, R> {
+    pub fn session(&self) -> HostSessionId {
+        self.binding.session
+    }
+
+    pub fn request(&self) -> HostRequestId {
+        self.binding.request
+    }
+
+    /// Inspecting/consuming this result does not mint owner acknowledgement.
+    pub fn into_result(self) -> HostResult<'session, R> {
+        self.result
+    }
+}
+
+/// The lifecycle milestones remain distinct; no runtime transition is implemented here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionMilestone {
+    ServiceTerminal,
+    OwnerAcknowledged,
+    RootsRetired,
+}
+
+static_assertions::assert_impl_all!(HostRequest<'static>: Send);
+static_assertions::assert_impl_all!(HostResponse<'static>: Send);
+static_assertions::assert_impl_all!(RegisteredRootRef<'static, MessageArguments>: Send, Sync);
+static_assertions::assert_not_impl_any!(ReplyPort<'static, MessageReply<'static>>: Clone, Copy);
+static_assertions::assert_not_impl_any!(Submitted<'static, MessagePlan<'static>>: Clone, Copy);
+
+/// Isolated compiler-contract setup, never production owner provenance.
+///
+/// It lends affinity and invariantly branded synthetic record references only
+/// inside the callback. No heap is installed, no roots are registered, and no
+/// host/registry can be attached. The fixture cannot mint a production session.
+#[cfg(feature = "contract-fixtures")]
+#[doc(hidden)]
+pub mod contract_fixture {
+    use super::*;
+    use std::cell::Cell;
+
+    pub struct Fixture<'session> {
+        affinity: &'session mut HostAffinity,
+        session: HostSessionId,
+        next_request: Cell<NonZeroU64>,
+        _session: PhantomData<fn(&'session ()) -> &'session ()>,
+    }
+
+    pub fn with_fixture<R>(body: impl for<'session> FnOnce(Fixture<'session>) -> R) -> R {
+        let mut affinity = HostAffinity {
+            _local: PhantomData,
+        };
+        body(Fixture {
+            affinity: &mut affinity,
+            session: HostSessionId(NonZeroU64::MAX),
+            next_request: Cell::new(NonZeroU64::MIN),
+            _session: PhantomData,
+        })
+    }
+
+    impl<'session> Fixture<'session> {
+        pub fn affinity(&mut self) -> &mut HostAffinity {
+            self.affinity
+        }
+
+        pub(crate) fn next_binding(&self) -> RequestIdentity {
+            let request = self.next_request.get();
+            self.next_request
+                .set(request.checked_add(1).expect("finite contract fixture"));
+            RequestIdentity {
+                session: self.session,
+                request: HostRequestId(request),
+                generation: HostRequestGeneration(NonZeroU64::MIN),
+            }
+        }
+
+        #[doc(hidden)]
+        pub fn record<K: RegisteredRecord>(
+            &self,
+            binding: RequestIdentity,
+        ) -> RegisteredRootRef<'session, K> {
+            RegisteredRootRef {
+                binding,
+                record: RootRecordId(binding.request.0),
+                _kind: PhantomData,
+                _session: PhantomData,
+            }
+        }
+
+        pub fn message(
+            &self,
+            native: OwnedNativeData,
+        ) -> Submitted<'session, MessagePlan<'session>> {
+            let binding = self.next_binding();
+            Submitted {
+                plan: MessagePlan {
+                    native,
+                    record: self.record(binding),
+                },
+                port: ReplyPort {
+                    binding,
+                    _reply: PhantomData,
+                    _session: PhantomData,
+                },
+            }
+        }
+
+        pub fn message_reply_for(
+            &self,
+            plan: &MessagePlan<'session>,
+            native: OwnedNativeData,
+        ) -> MessageReply<'session> {
+            MessageReply {
+                native,
+                record: self.record(plan.record.binding),
+            }
+        }
+
+        pub fn font(&self, native: OwnedNativeData) -> Submitted<'session, FontPlan<'session>> {
+            let binding = self.next_binding();
+            Submitted {
+                plan: FontPlan {
+                    native,
+                    record: self.record(binding),
+                },
+                port: ReplyPort {
+                    binding,
+                    _reply: PhantomData,
+                    _session: PhantomData,
+                },
+            }
+        }
+
+        pub fn font_reply_for(
+            &self,
+            plan: &FontPlan<'session>,
+            native: OwnedNativeData,
+        ) -> FontReply<'session> {
+            FontReply {
+                native,
+                record: self.record(plan.record.binding),
+            }
+        }
+
+        pub fn message_error_for(&self, plan: &MessagePlan<'session>) -> RootedCondition<'session> {
+            RootedCondition(self.record(plan.record.binding))
+        }
+
+        pub fn message_signal_for(
+            &self,
+            plan: &MessagePlan<'session>,
+        ) -> RootedThreadSignal<'session> {
+            RootedThreadSignal(self.record(plan.record.binding))
+        }
+    }
+}

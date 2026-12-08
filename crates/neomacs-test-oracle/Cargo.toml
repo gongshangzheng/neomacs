@@ -1,0 +1,11 @@
+[package]
+name = "neomacs-test-oracle"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+neomacs-parity-reference.workspace = true
+neomacs-test-env.workspace = true

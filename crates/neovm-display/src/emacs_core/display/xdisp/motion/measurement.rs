@@ -1,0 +1,416 @@
+//! Offscreen motion through the canonical row producer. Source newlines only
+//! choose a safe backtracking region; they never answer a display-row count.
+
+use super::*;
+use crate::window::display::WindowDisplayContextExt;
+use crate::window::{WindowLayoutQueryOutcome, WindowLayoutQueryScope};
+use neovm_edit::buffer::{Buffer, EmacsByteLen, EmacsBytePos};
+use neovm_value::intern::WellKnown;
+use std::num::NonZeroUsize;
+
+pub(super) fn source_line_start(buffer: &Buffer, pos: EmacsBytePos) -> EmacsBytePos {
+    let region = buffer.accessible_emacs_byte_region();
+    let raw_line_start = |position| {
+        buffer
+            .prev_newline_emacs_byte(position, region.start())
+            .map_or(region.start(), |newline| {
+                newline.add_len(EmacsByteLen::new(1))
+            })
+    };
+    let mut start = raw_line_start(region.clamp(pos));
+    // A source newline is not necessarily a display boundary. A replacing
+    // or invisible property may consume it. Retreat to the owning span and
+    // measure forward; never start a fresh interpretation in its middle.
+    // Conservatively include all overlay carriers: over-measuring is safe,
+    // choosing a boundary based on a lower-priority carrier is not.
+    // Fixed GNU text-property DEFSYMs; this measurement runs for every
+    // queried motion stop and previously re-interned both spellings.
+    static DISPLAY_PROPERTY: WellKnown = WellKnown::Display;
+    static INVISIBLE_PROPERTY: WellKnown = WellKnown::Invisible;
+    let properties = [
+        Value::symbol(&DISPLAY_PROPERTY),
+        Value::symbol(&INVISIBLE_PROPERTY),
+    ];
+    while start > region.start() {
+        let newline = start.saturating_sub_len(EmacsByteLen::new(1));
+        let mut owner_start = start;
+        for property in properties {
+            if buffer
+                .text_props_get_property_at_emacs_byte_pos(newline, property)
+                .is_some_and(|value| value.is_truthy())
+            {
+                owner_start = owner_start.min(
+                    buffer
+                        .text_props_previous_single_change_before_emacs_byte_pos(start, property)
+                        .unwrap_or(region.start()),
+                );
+            }
+            for overlay in buffer.overlays().iter_overlays_at_emacs_byte_pos(newline) {
+                if buffer
+                    .overlays()
+                    .overlay_get_named(overlay, property)
+                    .is_some_and(|value| value.is_truthy())
+                {
+                    owner_start = owner_start.min(
+                        buffer
+                            .overlays()
+                            .overlay_start_emacs_byte_pos(overlay)
+                            .unwrap_or(start),
+                    );
+                }
+            }
+        }
+        if owner_start >= start {
+            break;
+        }
+        start = raw_line_start(region.clamp(owner_start));
+    }
+    start
+}
+
+pub(super) fn backtrack(buffer: &Buffer, start: LispCharPos1, count: usize) -> LispCharPos1 {
+    let begv = buffer.accessible_emacs_byte_region().start();
+    let mut position = source_line_start(buffer, buffer.lisp_pos_to_emacs_byte_pos(start));
+    for _ in 0..count {
+        if position <= begv {
+            break;
+        }
+        position = source_line_start(buffer, position.saturating_sub_len(EmacsByteLen::new(1)));
+    }
+    buffer.emacs_byte_pos_to_lisp_char_pos(position)
+}
+
+/// Estimate the window's text column width for backward wrapped-line
+/// backtracking. This is only a starting-point heuristic; the canonical row
+/// walk below still establishes the exact visual row count.
+fn estimated_wrap_columns(eval: &Context, frame: FrameId, window: WindowId) -> Option<usize> {
+    let frame_ref = eval.frame_manager().get(frame)?;
+    let char_w = frame_ref.char_width.max(1.0);
+    let bounds = frame_ref.find_window(window)?.bounds();
+    let cols = (bounds.width / char_w).floor() as usize;
+    (cols >= 4).then_some(cols)
+}
+
+/// Backtrack through source lines until the estimated visual row count covers
+/// `target_rows`, returning `(start, source_lines_backed)`. When `wrap_cols` is
+/// `None` (truncated lines), every source line contributes 1 visual row.
+fn backtrack_with_wrap_estimate(
+    buffer: &Buffer,
+    start: LispCharPos1,
+    target_rows: usize,
+    wrap_cols: Option<usize>,
+) -> (LispCharPos1, usize) {
+    let begv = buffer.accessible_emacs_byte_region().start();
+    let origin_byte = buffer.lisp_pos_to_emacs_byte_pos(start);
+    let mut position = source_line_start(buffer, origin_byte);
+    let mut estimated_rows = match wrap_cols {
+        Some(cols) => origin_byte
+            .get()
+            .saturating_sub(position.get())
+            .checked_div(cols)
+            .unwrap_or(0)
+            .saturating_sub(1),
+        None => 0,
+    };
+    let mut lines_backed = 0usize;
+    while estimated_rows < target_rows && position > begv && lines_backed < target_rows {
+        let prev_end = position.saturating_sub_len(EmacsByteLen::new(1));
+        let prev_start = source_line_start(buffer, prev_end);
+        let line_rows = match wrap_cols {
+            Some(cols) => prev_end
+                .get()
+                .saturating_sub(prev_start.get())
+                .max(1)
+                .div_ceil(cols),
+            None => 1,
+        };
+        estimated_rows = estimated_rows.saturating_add(line_rows);
+        position = prev_start;
+        lines_backed += 1;
+    }
+    (
+        buffer.emacs_byte_pos_to_lisp_char_pos(position),
+        lines_backed,
+    )
+}
+
+fn failed(message: &str) -> Flow {
+    signal(LispCondition::Error, vec![Value::string(message)])
+}
+
+/// A row query is speculative: it never installs a presentation or moves a
+/// window marker. All motion consumers share its identity/freshness checks.
+pub(super) fn query(
+    eval: &mut Context,
+    frame: FrameId,
+    window: WindowId,
+    buffer: BufferId,
+    start: LispCharPos1,
+    count: NonZeroUsize,
+) -> Result<Option<WindowDisplaySnapshot>, Flow> {
+    query_scope(
+        eval,
+        frame,
+        window,
+        buffer,
+        WindowLayoutQueryScope::Rows { start, count },
+    )
+}
+
+pub(super) fn query_rows_until(
+    eval: &mut Context,
+    frame: FrameId,
+    window: WindowId,
+    buffer: BufferId,
+    start: LispCharPos1,
+    count: NonZeroUsize,
+    stop_after: LispCharPos1,
+) -> Result<Option<WindowDisplaySnapshot>, Flow> {
+    query_scope(
+        eval,
+        frame,
+        window,
+        buffer,
+        WindowLayoutQueryScope::RowsUntil {
+            start,
+            count,
+            stop_after,
+        },
+    )
+}
+
+pub(super) fn query_row_geometry(
+    eval: &mut Context,
+    frame: FrameId,
+    window: WindowId,
+    buffer: BufferId,
+    start: LispCharPos1,
+    count: NonZeroUsize,
+) -> Result<Option<WindowDisplaySnapshot>, Flow> {
+    query_scope(
+        eval,
+        frame,
+        window,
+        buffer,
+        WindowLayoutQueryScope::RowGeometry { start, count },
+    )
+}
+
+pub(super) fn query_row_geometry_until(
+    eval: &mut Context,
+    frame: FrameId,
+    window: WindowId,
+    buffer: BufferId,
+    start: LispCharPos1,
+    count: NonZeroUsize,
+    stop_after: LispCharPos1,
+) -> Result<Option<WindowDisplaySnapshot>, Flow> {
+    query_scope(
+        eval,
+        frame,
+        window,
+        buffer,
+        WindowLayoutQueryScope::RowGeometryUntil {
+            start,
+            count,
+            stop_after,
+        },
+    )
+}
+
+pub(super) fn query_scope(
+    eval: &mut Context,
+    frame: FrameId,
+    window: WindowId,
+    buffer: BufferId,
+    scope: WindowLayoutQueryScope,
+) -> Result<Option<WindowDisplaySnapshot>, Flow> {
+    eval.maybe_quit()?;
+    let snapshot = match eval.query_window_layout_scope(frame, window, scope)? {
+        WindowLayoutQueryOutcome::Ready(query) => query
+            .into_geometry()
+            .ok_or_else(|| failed("Display motion query produced no rows"))?,
+        WindowLayoutQueryOutcome::Unavailable => return Ok(None),
+        WindowLayoutQueryOutcome::LayoutBusy => {
+            return Err(failed(
+                "Window layout query reentered an active layout callback",
+            ));
+        }
+        WindowLayoutQueryOutcome::Failed(error) => {
+            return Err(failed(error.message()));
+        }
+    };
+    if motion_window(eval, Some(window), buffer) != Some((frame, window)) {
+        return Err(failed("Window changed during display motion"));
+    }
+    if snapshot.layout_freshness.as_ref().is_some_and(|freshness| {
+        Some(freshness)
+            != eval
+                .window_display_snapshot_freshness(frame, window, buffer)
+                .as_ref()
+    }) {
+        return Err(failed("Display motion query returned stale rows"));
+    }
+    Ok(Some(snapshot))
+}
+
+pub(super) fn resolve(
+    eval: &mut Context,
+    frame: FrameId,
+    window: WindowId,
+    request: MotionRequest,
+) -> Result<Option<MeasuredMotion>, Flow> {
+    Ok(resolve_with_snapshot(eval, frame, window, request)?.map(|(motion, _)| motion))
+}
+
+pub(super) fn resolve_with_snapshot(
+    eval: &mut Context,
+    frame: FrameId,
+    window: WindowId,
+    request: MotionRequest,
+) -> Result<Option<(MeasuredMotion, WindowDisplaySnapshot)>, Flow> {
+    resolve_with_snapshot_min_rows(eval, frame, window, request, None)
+}
+
+pub(super) fn resolve_with_snapshot_min_rows(
+    eval: &mut Context,
+    frame: FrameId,
+    window: WindowId,
+    request: MotionRequest,
+    min_rows: Option<NonZeroUsize>,
+) -> Result<Option<(MeasuredMotion, WindowDisplaySnapshot)>, Flow> {
+    let Some((_, initial_wrap)) = motion_parameters(eval, request) else {
+        return Ok(None);
+    };
+    let wrap_cols = (request.rows < 0 && !matches!(initial_wrap, LineWrap::Truncate))
+        .then(|| estimated_wrap_columns(eval, frame, window))
+        .flatten();
+    let Some(buffer) = eval.edit.buffers.get(request.buffer) else {
+        return Ok(None);
+    };
+    let needed_backward = if request.rows < 0 {
+        request.rows.unsigned_abs() as usize
+    } else {
+        0
+    };
+    let (mut start, mut backtrack_lines) = if request.rows < 0 {
+        backtrack_with_wrap_estimate(buffer, request.origin, needed_backward.min(64), wrap_cols)
+    } else if request.rows == 0 && min_rows.is_none() {
+        (backtrack(buffer, request.origin, 1), 1)
+    } else {
+        (backtrack(buffer, request.origin, 0), 0)
+    };
+    // For backward motion (`request.rows < 0`), `RowsUntil` stops the walk
+    // immediately after the row covering `request.origin`, so a generous safety
+    // cap avoids the 24 -> 48 doubling retry on moderately wrapped lines
+    // without laying out a single row past `origin`.
+    let initial_rows = if request.rows < 0 {
+        needed_backward
+            .saturating_mul(2)
+            .saturating_add(2)
+            .clamp(4, 128)
+    } else {
+        let base = request.rows.unsigned_abs().saturating_add(2).clamp(4, 64) as usize;
+        min_rows.map_or(base, |min| base.max(min.get()))
+    };
+    let mut count = NonZeroUsize::new(initial_rows).expect("nonzero initial row budget");
+    let mut needs_points = request.goal_column.is_some();
+    loop {
+        let Some(snapshot) = (if request.rows < 0 {
+            if needs_points {
+                query_rows_until(
+                    eval,
+                    frame,
+                    window,
+                    request.buffer,
+                    start,
+                    count,
+                    request.origin,
+                )?
+            } else {
+                query_row_geometry_until(
+                    eval,
+                    frame,
+                    window,
+                    request.buffer,
+                    start,
+                    count,
+                    request.origin,
+                )?
+            }
+        } else if needs_points {
+            query(eval, frame, window, request.buffer, start, count)?
+        } else {
+            query_row_geometry(eval, frame, window, request.buffer, start, count)?
+        }) else {
+            return Ok(None);
+        };
+        let (accessible, wrap) = motion_parameters(eval, request)
+            .ok_or_else(|| failed("Buffer changed during display motion"))?;
+        match vertical_motion_on_rows(&snapshot, request, accessible, wrap) {
+            RowMotion::Complete(motion) | RowMotion::AccessibleBoundary(motion) => {
+                return Ok(Some((motion, snapshot)));
+            }
+            RowMotion::NeedsPoints | RowMotion::NeedsGoalColumnRow { .. } if !needs_points => {
+                needs_points = true;
+                continue;
+            }
+            RowMotion::NeedsPoints
+            | RowMotion::NeedsGoalColumnRow { .. }
+            | RowMotion::NeedsMoreRows => {}
+        }
+        // GNU backs up through source lines and measures forward. Expand
+        // geometrically only when the measured rows prove the region too short.
+        let rows = snapshot_text_rows(&snapshot);
+        if rows.is_empty() {
+            return Err(failed("Display motion measurement has no source rows"));
+        }
+        let incomplete_eob_tail = request.rows > 0
+            && request.goal_column.is_none()
+            && matches!(
+                snapshot.eob_overlay_motion,
+                crate::window::EobOverlayMotionCoverage::Incomplete { anchor }
+                    if anchor == accessible.end_lisp()
+            )
+            && snapshot_row_index_for_pos_or_truncated_line(
+                &rows,
+                request.origin,
+                accessible.end_lisp(),
+            )
+            .is_some();
+        if request.rows < 0
+            && let Some(origin_idx) = snapshot_row_index_for_pos(&rows, request.origin)
+            && start > accessible.start_lisp()
+        {
+            let covered_rows = origin_idx.max(1);
+            let missing_rows = needed_backward.saturating_sub(origin_idx).max(1);
+            let extra_lines = missing_rows
+                .saturating_mul(backtrack_lines.max(1))
+                .div_ceil(covered_rows)
+                .clamp(1, 128);
+            let buffer = eval
+                .edit
+                .buffers
+                .get(request.buffer)
+                .expect("validated source buffer");
+            start = backtrack(buffer, start, extra_lines);
+            backtrack_lines = backtrack_lines.saturating_add(extra_lines);
+        } else if rows.last().and_then(|row| row.end_buffer_pos) == Some(accessible.end_lisp())
+            && !incomplete_eob_tail
+        {
+            // More rows cannot expose an origin missing from complete source
+            // coverage. An observed, unfinished EOB overlay is different: its
+            // source anchor is covered, but its physical traversal still needs
+            // rows. Do not terminate that query just because it reached ZV.
+            return Err(failed(
+                "Display motion origin is outside measured source coverage",
+            ));
+        }
+        let Some(next_count) = count.get().checked_mul(2).and_then(NonZeroUsize::new) else {
+            return Err(failed(
+                "Display motion measurement exceeds the row address space",
+            ));
+        };
+        count = next_count;
+    }
+}

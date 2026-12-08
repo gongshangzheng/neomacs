@@ -1,0 +1,50 @@
+[package]
+name = "neomacs-tui-tests"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+# This crate exists only for its integration tests.
+# `src/lib.rs` provides the shared test harness (TuiSession, screen
+# diffing, key translation). Every file in `tests/` is a module of the
+# ONE `tui` test binary (rooted at `tests/tui.rs`): each used to be its
+# own binary, which meant 37 separate static links of neovm-core and
+# Cranelift for zero benefit — nextest executes every test in its own
+# process regardless of how many binaries contain them.
+autotests = false
+
+[[test]]
+name = "tui"
+path = "tests/tui.rs"
+
+
+[features]
+# Diagnostic reproduction aids that drive real editors and settle idle probes.
+# Tools, not part of the default run; kept building by the gate's opt-in check.
+doom-repro = []
+
+[dependencies]
+expect-test = "1.5.1"
+
+[dev-dependencies]
+# Lexer, parser and manifest reader for `src/wall_clock_guard_test.rs`.
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "3.0.3", features = ["full", "visit"] }
+toml.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+vt100 = "0.16"
+pty-process = "0.5"
+libc = { workspace = true }
+tempfile.workspace = true
+neomacs-display-protocol.workspace = true
+neomacs-infra.workspace = true
+neomacs-melpa-test-support.workspace = true
+neomacs-test-env.workspace = true
+neomacs-test-oracle.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+static_assertions.workspace = true
+tracing.workspace = true

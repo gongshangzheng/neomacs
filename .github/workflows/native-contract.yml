@@ -1,0 +1,490 @@
+name: native terminal contract
+
+# Manual-only: all four jobs run on explicit workflow_dispatch. The
+# archive-based suites cover the Linux neovm-core file-notify subset; the
+# native terminfo, console, and macOS/Windows file-notify checks stay
+# available on demand. Uncomment the push/pull_request blocks to restore
+# automatic runs.
+on:
+  # push:
+  #   branches:
+  #     - main
+  # pull_request:
+  #   branches:
+  #     - main
+  workflow_dispatch:
+
+# A run on main is never cancelled and never queued behind another run (a
+# group of its own per run); on any other ref a newer run cancels the
+# superseded one. test-suite.yml's concurrency note has the reasons.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  native-terminfo:
+    name: native terminfo (${{ matrix.label }})
+    if: github.event_name != 'schedule'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            label: linux
+          - runner: macos-latest
+            label: macos-system
+          - runner: macos-latest
+            label: macos-homebrew
+    steps:
+      - &checkout
+        name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Linux terminfo tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libncurses-dev ncurses-bin pkg-config
+
+      - name: Select Apple ncurses
+        if: matrix.label == 'macos-system'
+        run: |
+          echo "NCURSES_NO_PKG_CONFIG=1" >> "$GITHUB_ENV"
+          echo "NCURSESW_NO_PKG_CONFIG=1" >> "$GITHUB_ENV"
+          echo "/usr/bin" >> "$GITHUB_PATH"
+
+      - name: Select Homebrew ncurses
+        if: matrix.label == 'macos-homebrew'
+        run: |
+          brew install ncurses pkg-config
+          echo "PKG_CONFIG_PATH=$(brew --prefix ncurses)/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "$(brew --prefix ncurses)/bin" >> "$GITHUB_PATH"
+
+      - name: Set up Rust tooling
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-terminfo-${{ matrix.label }}
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          install-nextest: "true"
+
+      - name: Probe Apple padding ABI independently
+        if: matrix.label == 'macos-system'
+        run: python3 crates/neomacs-terminfo/tests/padding_probe.py
+
+      - name: Compare native expansion and test snapshots
+        run: cargo nextest run -p neomacs-terminfo --locked
+
+  native-terminal-output:
+    name: native terminal output (${{ matrix.label }})
+    if: github.event_name != 'schedule'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            label: macos-aarch64
+          - runner: windows-latest
+            label: windows-msvc-x86_64
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - *checkout
+
+      - name: Select Apple ncurses
+        if: runner.os == 'macOS'
+        run: |
+          brew install pkg-config
+          echo "NCURSES_NO_PKG_CONFIG=1" >> "$GITHUB_ENV"
+          echo "NCURSESW_NO_PKG_CONFIG=1" >> "$GITHUB_ENV"
+          echo "/usr/bin" >> "$GITHUB_PATH"
+
+      - name: Set up Rust tooling
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-terminal-output-${{ matrix.label }}
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          install-nextest: "true"
+
+      - name: Test macOS terminal output and capability policy
+        if: runner.os == 'macOS'
+        run: >-
+          cargo nextest run -p neomacs --lib --locked
+          --no-default-features --features neo-term
+          -E 'test(tty_output::) | test(tty_init::) | test(terminal_capabilities::) | test(secondary_tty::)'
+
+      - name: Test Windows terminal output in an owned console
+        if: runner.os == 'Windows'
+        shell: python
+        run: |
+          import subprocess
+          import sys
+          sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+          with subprocess.Popen(
+              ["cargo", "nextest", "run", "-p", "neomacs", "--lib", "--locked",
+               "--no-default-features", "--features", "neo-term",
+               "-E", "test(tty_output::windows::tests) | test(tty_init::)",
+               "--run-ignored", "all", "--test-threads", "1"],
+              creationflags=subprocess.CREATE_NEW_CONSOLE,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+              encoding="utf-8",
+              errors="replace",
+          ) as process:
+              for line in process.stdout:
+                  print(line, end="", flush=True)
+              raise SystemExit(process.wait())
+
+  # Cross-compilation cannot exercise inotify, kqueue, or
+  # ReadDirectoryChangesW.  Keep this independent from the workspace check so
+  # an unrelated platform-only crate failure cannot skip the native runtime
+  # contract, and build only neovm-core's library test binary.
+  native-file-notify:
+    name: native file notifications (${{ matrix.label }})
+    if: ${{ github.event_name != 'schedule' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            label: linux-x86_64
+          - runner: macos-latest
+            label: macos-aarch64
+          - runner: windows-latest
+            label: windows-msvc-x86_64
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - *checkout
+
+      # neovm-core depends on `dbus` for every unix but macOS, and
+      # `libdbus-sys`'s build script panic!()s when `dbus-1.pc` is missing --
+      # it has no HAVE_DBUS=no mode (see release.yml's dbus-devel comment).
+      # Ubuntu's package is `libdbus-1-dev`.
+      - name: Install libdbus dev headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+
+      - name: Set up Rust tooling
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-file-notify-${{ matrix.label }}
+          cache-shared-key: ${{ matrix.label }}-dev
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          install-nextest: "true"
+
+      - name: Test native runtime contracts
+        shell: bash
+        run: >-
+          cargo nextest run -p neovm-core --lib
+          -E 'test(native_runtime_test) |
+          test(windows_set_file_times_does_not_require_content_write_access) |
+          test(windows_file_writable_p_accepts_existing_directory_forms) |
+          test(windows_copy_file_without_keep_time_refreshes_timestamps) |
+          test(copy_file_keep_time_preserves_source_modification_time) |
+          test(backup_buffer_uses_rename_when_copying_is_disabled)'
+
+  # The native Rust tests above isolate backend/thread/lifecycle failures.  A
+  # release Neomacs is still required to prove the public Lisp API, special
+  # event dispatch, timers, auto-revert, and backend agree as one system.  The
+  # Linux release runtime is already built below; build only the two other
+  # native products here instead of paying for a second Linux release link.
+  file-notify-public-ert:
+    name: GNU file notification ERT (${{ matrix.label }})
+    if: ${{ github.event_name != 'schedule' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            label: macos-aarch64
+            binary: target/release-fast/neomacs
+          - runner: windows-latest
+            label: windows-msvc-x86_64
+            binary: target/release-fast/neomacs.exe
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      RUST_LOG: warn
+    steps:
+      - *checkout
+
+      - uses: ./.github/actions/install-build-deps
+
+      - name: Set up Rust tooling
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-file-notify-ert-${{ matrix.label }}
+          cache-shared-key: ${{ matrix.label }}-release-fast
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build fresh release runtime
+        shell: bash
+        run: cargo xtask fresh-build --profile release-fast
+
+      - name: Test Windows -nw startup in owned console and ConPTY (#935)
+        if: runner.os == 'Windows'
+        shell: python
+        run: |
+          import ctypes
+          import ctypes.wintypes as wt
+          import os
+          import subprocess
+          import tempfile
+          import threading
+
+          binary = os.path.abspath("target/release-fast/neomacs.exe")
+          base_env = {k: v for k, v in os.environ.items() if k.upper() != "TERM"}
+
+          def write_probe(td: str, name: str) -> tuple[str, str]:
+              out_path = os.path.join(td, f"{name}.sexp")
+              probe_path = os.path.join(td, f"{name}.el")
+              escaped = out_path.replace("\\", "\\\\")
+              with open(probe_path, "w", encoding="utf-8") as fh:
+                  fh.write(
+                      f'(condition-case err\n'
+                      f'    (progn\n'
+                      f'      (let* ((f1 (selected-frame))\n'
+                      f'             (f2 (make-terminal-frame nil))\n'
+                      f'             (vtp (w32-use-virtual-terminal-p))\n'
+                      f'             (orig-legacy (get-screen-color nil))\n'
+                      f'             (orig-vtp (get-screen-color t))\n'
+                      f'             (set-leg-ok (and (eq (set-screen-color 14 1 nil) t)\n'
+                      f'                              (equal (get-screen-color nil) \'(14 1))\n'
+                      f'                              (equal (get-screen-color t) orig-vtp)))\n'
+                      f'             (set-vtp-ok (and (eq (set-screen-color 123456 654321 t) t)\n'
+                      f'                              (equal (get-screen-color t) \'(123456 654321))\n'
+                      f'                              (equal (get-screen-color nil) \'(14 1))))\n'
+                      f'             (res (list (frame-total-cols f1)\n'
+                      f'                        (frame-total-lines f1)\n'
+                      f'                        (frame-height f1)\n'
+                      f'                        (terminal-name f1)\n'
+                      f'                        (tty-type f1)\n'
+                      f'                        (terminal-parameter f1 \'terminal-initted)\n'
+                      f'                        (featurep \'term/w32console)\n'
+                      f'                        vtp\n'
+                      f'                        (boundp \'w32--terminal-is-conhost)\n'
+                      f'                        (consp (tty-color-alist f1))\n'
+                      f'                        set-leg-ok\n'
+                      f'                        set-vtp-ok\n'
+                      f'                        baud-rate\n'
+                      f'                        (display-color-cells f1)\n'
+                      f'                        (frame-live-p f2)\n'
+                      f'                        (= (frame-total-cols f2) (frame-total-cols f1))\n'
+                      f'                        (= (frame-total-lines f2) (frame-total-lines f1)))))\n'
+                      f'        (set-screen-color (car orig-legacy) (cadr orig-legacy) nil)\n'
+                      f'        (set-screen-color (car orig-vtp) (cadr orig-vtp) t)\n'
+                      f'        (delete-frame f2)\n'
+                      f'        (with-temp-file "{escaped}"\n'
+                      f'          (insert (prin1-to-string res))))\n'
+                      f'      (kill-emacs 0))\n'
+                      f'  (error\n'
+                      f'   (with-temp-file "{escaped}"\n'
+                      f'     (insert (format "ERROR: %S" err)))\n'
+                      f'   (kill-emacs 1)))\n'
+                  )
+              return probe_path, out_path
+
+          # 1. Owned Win32 console (CREATE_NEW_CONSOLE) with TERM unset — exact #935 cmd.exe shape.
+          with tempfile.TemporaryDirectory() as td:
+              probe_path, out_path = write_probe(td, "console")
+              proc = subprocess.Popen(
+                  [binary, "-Q", "-nw", "-l", probe_path],
+                  env=base_env,
+                  creationflags=subprocess.CREATE_NEW_CONSOLE,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+                  encoding="utf-8",
+                  errors="replace",
+              )
+              stdout, stderr = proc.communicate(timeout=60)
+              probe_out = open(out_path, encoding="utf-8").read().strip() if os.path.exists(out_path) else "<missing>"
+              assert proc.returncode == 0, f"CREATE_NEW_CONSOLE -nw exited {proc.returncode}: probe={probe_out!r} stdout={stdout!r} stderr={stderr!r}"
+              result = probe_out
+              print(f"CREATE_NEW_CONSOLE -nw result: {result}", flush=True)
+              assert '"CONOUT$"' in result, f"expected CONOUT$ terminal-name, got {result}"
+              assert '"w32console" terminal-init-w32console t t t t t t ' in result, (
+                  f"expected w32console init + primitives to pass, got {result}"
+              )
+              assert " 19200 " in result, f"expected 19200 baud-rate, got {result}"
+              assert result.endswith(" t t t)"), f"expected live secondary frame with matching size, got {result}"
+
+          # 2. Real Windows ConPTY (CreatePseudoConsole) with explicit 92x27 dimensions and TERM unset.
+          kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+          class COORD(ctypes.Structure):
+              _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
+          class STARTUPINFOW(ctypes.Structure):
+              _fields_ = [
+                  ("cb", wt.DWORD),
+                  ("lpReserved", wt.LPWSTR),
+                  ("lpDesktop", wt.LPWSTR),
+                  ("lpTitle", wt.LPWSTR),
+                  ("dwX", wt.DWORD),
+                  ("dwY", wt.DWORD),
+                  ("dwXSize", wt.DWORD),
+                  ("dwYSize", wt.DWORD),
+                  ("dwXCountChars", wt.DWORD),
+                  ("dwYCountChars", wt.DWORD),
+                  ("dwFillAttribute", wt.DWORD),
+                  ("dwFlags", wt.DWORD),
+                  ("wShowWindow", wt.WORD),
+                  ("cbReserved2", wt.WORD),
+                  ("lpReserved2", ctypes.POINTER(ctypes.c_byte)),
+                  ("hStdInput", wt.HANDLE),
+                  ("hStdOutput", wt.HANDLE),
+                  ("hStdError", wt.HANDLE),
+              ]
+
+          class STARTUPINFOEXW(ctypes.Structure):
+              _fields_ = [
+                  ("StartupInfo", STARTUPINFOW),
+                  ("lpAttributeList", ctypes.c_void_p),
+              ]
+
+          class PROCESS_INFORMATION(ctypes.Structure):
+              _fields_ = [
+                  ("hProcess", wt.HANDLE),
+                  ("hThread", wt.HANDLE),
+                  ("dwProcessId", wt.DWORD),
+                  ("dwThreadId", wt.DWORD),
+              ]
+
+          kernel32.CreatePipe.argtypes = [ctypes.POINTER(wt.HANDLE), ctypes.POINTER(wt.HANDLE), ctypes.c_void_p, wt.DWORD]
+          kernel32.CreatePipe.restype = wt.BOOL
+          kernel32.CreatePseudoConsole.argtypes = [COORD, wt.HANDLE, wt.HANDLE, wt.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+          kernel32.CreatePseudoConsole.restype = ctypes.c_long
+          kernel32.ClosePseudoConsole.argtypes = [ctypes.c_void_p]
+          kernel32.ClosePseudoConsole.restype = None
+          kernel32.InitializeProcThreadAttributeList.argtypes = [ctypes.c_void_p, wt.DWORD, wt.DWORD, ctypes.POINTER(ctypes.c_size_t)]
+          kernel32.InitializeProcThreadAttributeList.restype = wt.BOOL
+          kernel32.UpdateProcThreadAttribute.argtypes = [ctypes.c_void_p, wt.DWORD, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
+          kernel32.UpdateProcThreadAttribute.restype = wt.BOOL
+          kernel32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+          kernel32.DeleteProcThreadAttributeList.restype = None
+          kernel32.CreateProcessW.argtypes = [wt.LPCWSTR, wt.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wt.BOOL, wt.DWORD, ctypes.c_void_p, wt.LPCWSTR, ctypes.POINTER(STARTUPINFOEXW), ctypes.POINTER(PROCESS_INFORMATION)]
+          kernel32.CreateProcessW.restype = wt.BOOL
+          kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+          kernel32.WaitForSingleObject.restype = wt.DWORD
+          kernel32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+          kernel32.GetExitCodeProcess.restype = wt.BOOL
+          kernel32.ReadFile.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD), ctypes.c_void_p]
+          kernel32.ReadFile.restype = wt.BOOL
+          kernel32.CloseHandle.argtypes = [wt.HANDLE]
+          kernel32.CloseHandle.restype = wt.BOOL
+
+          with tempfile.TemporaryDirectory() as td:
+              probe_path, out_path = write_probe(td, "conpty")
+              in_r, in_w = wt.HANDLE(), wt.HANDLE()
+              out_r, out_w = wt.HANDLE(), wt.HANDLE()
+              assert kernel32.CreatePipe(ctypes.byref(in_r), ctypes.byref(in_w), None, 0)
+              assert kernel32.CreatePipe(ctypes.byref(out_r), ctypes.byref(out_w), None, 0)
+              hpc = ctypes.c_void_p()
+              hr = kernel32.CreatePseudoConsole(COORD(92, 27), in_r, out_w, 0, ctypes.byref(hpc))
+              assert hr == 0, f"CreatePseudoConsole failed: HRESULT=0x{hr & 0xffffffff:08x}"
+              kernel32.CloseHandle(in_r)
+              kernel32.CloseHandle(out_w)
+
+              captured = bytearray()
+              def drain():
+                  buf = ctypes.create_string_buffer(4096)
+                  n = wt.DWORD()
+                  while kernel32.ReadFile(out_r, buf, 4096, ctypes.byref(n), None) and n.value > 0:
+                      captured.extend(buf.raw[:n.value])
+              t = threading.Thread(target=drain, daemon=True)
+              t.start()
+
+              attr_size = ctypes.c_size_t(0)
+              kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
+              attr_buf = ctypes.create_string_buffer(attr_size.value)
+              assert kernel32.InitializeProcThreadAttributeList(attr_buf, 1, 0, ctypes.byref(attr_size))
+              PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016
+              assert kernel32.UpdateProcThreadAttribute(
+                  attr_buf, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                  hpc, ctypes.sizeof(ctypes.c_void_p), None, None
+              )
+
+              si = STARTUPINFOEXW()
+              si.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
+              si.lpAttributeList = ctypes.addressof(attr_buf)
+              pi = PROCESS_INFORMATION()
+
+              cmdline = subprocess.list2cmdline([binary, "-Q", "-nw", "-l", probe_path])
+              env_block = "\0".join(f"{k}={v}" for k, v in base_env.items()) + "\0\0"
+              env_buf = ctypes.create_unicode_buffer(env_block)
+              EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+              CREATE_UNICODE_ENVIRONMENT = 0x00000400
+              ok = kernel32.CreateProcessW(
+                  None,
+                  ctypes.create_unicode_buffer(cmdline),
+                  None, None, False,
+                  EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                  env_buf, None, ctypes.byref(si), ctypes.byref(pi),
+              )
+              assert ok, f"CreateProcessW failed: err={ctypes.get_last_error()}"
+              wait_rc = kernel32.WaitForSingleObject(pi.hProcess, 60_000)
+              exit_code = wt.DWORD()
+              kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(exit_code))
+              kernel32.ClosePseudoConsole(hpc)
+              kernel32.DeleteProcThreadAttributeList(attr_buf)
+              kernel32.CloseHandle(in_w)
+              kernel32.CloseHandle(out_r)
+              kernel32.CloseHandle(pi.hThread)
+              kernel32.CloseHandle(pi.hProcess)
+              t.join(timeout=5)
+              probe_out = open(out_path, encoding="utf-8").read().strip() if os.path.exists(out_path) else "<missing>"
+              assert wait_rc == 0, f"ConPTY -nw timed out (wait_rc={wait_rc}), probe={probe_out!r}, output={captured!r}"
+              assert exit_code.value == 0, f"ConPTY -nw exited {exit_code.value}, probe={probe_out!r}, output={captured!r}"
+              result = probe_out
+              print(f"ConPTY 92x27 -nw result: {result}", flush=True)
+              assert result.startswith("(92 27 "), f"expected exact 92x27 ConPTY dimensions, got {result}"
+              assert '"CONOUT$"' in result, f"expected CONOUT$ terminal-name, got {result}"
+              assert '"w32console" terminal-init-w32console t t t t t t ' in result, (
+                  f"expected w32console init + primitives to pass, got {result}"
+              )
+              assert " 19200 " in result, f"expected 19200 baud-rate, got {result}"
+              assert result.endswith(" t t t)"), f"expected live secondary frame with matching 92x27 size, got {result}"
+
+      # loaddefs-gen deliberately warns and continues when loading a source
+      # file fails, so a successful fresh-build exit status alone cannot catch
+      # a broken clean-tree bootstrap.  Simulate Darwin without the generated
+      # tramp-loaddefs seed and require Tramp's source-loading guard to work.
+      - name: Test clean-tree Tramp loaddefs bootstrap
+        shell: bash
+        run: >-
+          "${{ matrix.binary }}" --batch -Q
+          -L lisp/net
+          -l test/lisp/net/tramp-bootstrap-tests.el
+          -f ert-run-tests-batch-and-exit
+
+      - name: Run unchanged upstream GNU file-notify ERT suite
+        shell: bash
+        run: |
+          set -euxo pipefail
+          task_tmp="$PWD/target/file-notify-ert-tmp"
+          mkdir -p "$task_tmp"
+          if [ "$RUNNER_OS" = Windows ]; then
+            task_tmp="$(cygpath -w "$task_tmp")"
+            export REMOTE_TEMPORARY_FILE_DIRECTORY=NUL
+            export TEMP="$task_tmp"
+            export TMP="$task_tmp"
+          else
+            export REMOTE_TEMPORARY_FILE_DIRECTORY=/dev/null
+          fi
+          export TMPDIR="$task_tmp"
+          "${{ matrix.binary }}" --batch -Q \
+            -l test/lisp/filenotify-tests.el \
+            -f ert-run-tests-batch-and-exit

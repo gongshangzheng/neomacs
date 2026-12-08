@@ -1,0 +1,250 @@
+//! Production input completion, independent of latency diagnostics.
+//!
+//! A frame captures a completion frontier by value. Later command completion
+//! cannot retroactively acknowledge input in that older frame. Nested commands
+//! may finish out of order; the frontier never passes an unfinished command.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+const MAX_PENDING: usize = 1024;
+static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InputCheckpoint {
+    pub stream: u64,
+    pub through: u64,
+}
+
+#[derive(Debug, Default)]
+struct Frontier {
+    through: u64,
+    pending: VecDeque<bool>,
+}
+
+#[derive(Debug)]
+struct StreamState {
+    id: u64,
+    frontier: Mutex<Frontier>,
+}
+
+/// One ordered frontend input stream. Clones share its sequence namespace.
+#[derive(Clone, Debug)]
+pub struct InputStream(Arc<StreamState>);
+
+impl Default for InputStream {
+    fn default() -> Self {
+        Self(Arc::new(StreamState {
+            id: NEXT_STREAM.fetch_add(1, Ordering::Relaxed),
+            frontier: Mutex::new(Frontier::default()),
+        }))
+    }
+}
+
+impl InputStream {
+    /// Refuse tracking when the bounded ledger is full. The caller must still
+    /// deliver the input normally, but cannot predict untracked input.
+    pub fn issue(&self) -> Option<InputDelivery> {
+        let mut frontier = self.0.frontier.lock().unwrap();
+        if frontier.pending.len() == MAX_PENDING {
+            return None;
+        }
+        let serial = frontier
+            .through
+            .checked_add(frontier.pending.len() as u64 + 1)?;
+        frontier.pending.push_back(false);
+        Some(InputDelivery(Arc::new(Delivery {
+            receipt: InputReceipt {
+                stream: self.clone(),
+                serial,
+                outcome: Arc::new(AtomicU8::new(0)),
+            },
+        })))
+    }
+
+    fn checkpoint(&self) -> InputCheckpoint {
+        InputCheckpoint {
+            stream: self.0.id,
+            through: self.0.frontier.lock().unwrap().through,
+        }
+    }
+}
+
+/// Transport evidence only; this does not authorize any editor operation.
+#[derive(Clone)]
+pub struct InputReceipt {
+    stream: InputStream,
+    serial: u64,
+    outcome: Arc<AtomicU8>,
+}
+
+/// The queued event owns delivery; observational receipts do not keep it alive.
+/// Discarding the last undelivered copy cancels its prediction explicitly.
+#[derive(Clone, Debug)]
+pub struct InputDelivery(Arc<Delivery>);
+
+#[derive(Debug)]
+struct Delivery {
+    receipt: InputReceipt,
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        self.receipt.resolve(2);
+    }
+}
+
+impl InputDelivery {
+    pub fn receipt(&self) -> InputReceipt {
+        self.0.receipt.clone()
+    }
+    pub fn acknowledged_by(&self, checkpoints: &[InputCheckpoint]) -> bool {
+        self.0.receipt.acknowledged_by(checkpoints)
+    }
+    fn complete(&self) {
+        self.0.receipt.resolve(1);
+    }
+}
+
+impl std::fmt::Debug for InputReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InputReceipt")
+            .field("stream", &self.stream.0.id)
+            .field("serial", &self.serial)
+            .finish()
+    }
+}
+
+impl InputReceipt {
+    pub fn acknowledged_by(&self, checkpoints: &[InputCheckpoint]) -> bool {
+        checkpoints.iter().any(|checkpoint| {
+            checkpoint.stream == self.stream.0.id && checkpoint.through >= self.serial
+        })
+    }
+
+    pub fn same_input(&self, other: &Self) -> bool {
+        self.serial == other.serial && self.stream.0.id == other.stream.0.id
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.outcome.load(Ordering::Acquire) == 2
+    }
+
+    fn resolve(&self, outcome: u8) {
+        if self
+            .outcome
+            .compare_exchange(0, outcome, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let mut frontier = self.stream.0.frontier.lock().unwrap();
+        let Some(offset) = self.serial.checked_sub(frontier.through + 1) else {
+            return;
+        };
+        if let Some(done) = frontier.pending.get_mut(offset as usize) {
+            *done = true;
+        }
+        while frontier.pending.front() == Some(&true) {
+            frontier.pending.pop_front();
+            frontier.through += 1;
+        }
+    }
+}
+
+/// Evaluator-owned input staging. No Lisp values or live buffer data enter
+/// the shared transport ledger.
+#[derive(Debug, Default)]
+pub struct InputProgress {
+    streams: BTreeMap<u64, Weak<StreamState>>,
+    staging: Rc<RefCell<InputStaging>>,
+}
+
+#[derive(Debug, Default)]
+struct InputStaging {
+    pending: Vec<InputDelivery>,
+    scopes: Vec<(u64, Vec<InputDelivery>)>,
+    next_scope: u64,
+}
+
+impl InputProgress {
+    pub fn consumed(&mut self, receipt: InputDelivery) {
+        self.streams.retain(|_, stream| stream.strong_count() > 0);
+        self.streams
+            .entry(receipt.0.receipt.stream.0.id)
+            .or_insert_with(|| Arc::downgrade(&receipt.0.receipt.stream.0));
+        let mut staging = self.staging.borrow_mut();
+        if let Some((_, inputs)) = staging.scopes.last_mut() {
+            inputs.push(receipt);
+        } else {
+            staging.pending.push(receipt);
+        }
+    }
+
+    /// Begin before reading keys, so canceled or unbound sequences complete
+    /// too. Nested command readers own their own receipts; synchronous reads
+    /// inside an ordinary command belong to that command's scope.
+    pub fn begin_command(&mut self) -> CommandInputs {
+        let mut staging = self.staging.borrow_mut();
+        staging.next_scope += 1;
+        let scope = staging.next_scope;
+        let inputs = std::mem::take(&mut staging.pending);
+        staging.scopes.push((scope, inputs));
+        CommandInputs {
+            staging: self.staging.clone(),
+            scope,
+        }
+    }
+
+    /// Observe the innermost executing command without retaining delivery
+    /// ownership. Timers and callers outside a command have no preview inputs.
+    pub fn current_command_receipts(&self) -> Vec<InputReceipt> {
+        self.staging
+            .borrow()
+            .scopes
+            .last()
+            .map_or_else(Vec::new, |(_, inputs)| {
+                if inputs.len() > 128 {
+                    return Vec::new();
+                }
+                inputs.iter().map(InputDelivery::receipt).collect()
+            })
+    }
+
+    pub fn checkpoint(&self) -> Vec<InputCheckpoint> {
+        self.streams
+            .values()
+            .filter_map(Weak::upgrade)
+            .map(|stream| InputStream(stream).checkpoint())
+            .collect()
+    }
+}
+
+#[must_use]
+pub struct CommandInputs {
+    staging: Rc<RefCell<InputStaging>>,
+    scope: u64,
+}
+
+impl Drop for CommandInputs {
+    fn drop(&mut self) {
+        let mut staging = self.staging.borrow_mut();
+        if let Some(index) = staging
+            .scopes
+            .iter()
+            .position(|(scope, _)| *scope == self.scope)
+        {
+            let (_, inputs) = staging.scopes.remove(index);
+            for receipt in inputs {
+                receipt.complete();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/input_progress_test.rs"]
+mod tests;

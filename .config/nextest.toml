@@ -1,0 +1,225 @@
+nextest-version = "0.9.137"
+experimental = ["wrapper-scripts", "setup-scripts"]
+
+# Memory-limited wrapper: each test process gets an 8GB virtual address space limit.
+# Uses prlimit (RLIMIT_AS) so allocation failures produce a Rust abort with
+# backtrace instead of a silent SIGKILL from cgroup OOM killer.
+# Also disable Mesa's implicit VK_LAYER_MESA_device_select layer (NODEVICE_SELECT=1):
+# during vkEnumeratePhysicalDevices it calls xcb_connect(DISPLAY) or
+# wl_display_connect(WAYLAND_DISPLAY) with no timeout even for headless/surfaceless
+# wgpu tests, hanging them at 0% CPU whenever the ambient desktop server stalls.
+[scripts.wrapper.memory-limit]
+command = 'env NODEVICE_SELECT=1 prlimit --as=8589934592 --'
+
+# Compile-contract drivers spawn compiler workers, not Lisp/VM test threads.
+# Keep the same address-space bound without reserving 128MiB for each worker.
+[scripts.wrapper.compiler-memory-limit]
+command = 'env -u RUST_MIN_STACK prlimit --as=8589934592 --'
+
+# ThreadSanitizer maps multi-terabyte virtual shadow memory, so `prlimit --as`
+# aborts before main() with `ThreadSanitizer setrlimit() failed 22`. The `tsan`
+# profile replaces `memory-limit` with a pass-through wrapper while keeping
+# `NODEVICE_SELECT=1` and leaving `profile.default` unchanged.
+[scripts.wrapper.tsan-no-rlimit]
+command = 'env NODEVICE_SELECT=1'
+
+[scripts.setup.melpa-infra-preflight]
+command = { command-line = "scripts/melpa-infra-preflight.sh", relative-to = "workspace-root" }
+slow-timeout = { period = "60s", terminate-after = 1 }
+capture-stdout = true
+capture-stderr = true
+
+[profile.default]
+# The P11 thread soak (tests/core.rs -> thread_soak.rs, test `thread_soak::soak`) is a driver: it
+# spawns a built editor on the tracked rows under crates/neovm-core/tests/soak/ through the tracked
+# portable launcher. Its default mode is a smoke (14 scenarios x Sim + green at 1 s, <= 2 min), so it
+# runs in default `cargo nextest run`; the editor is resolved from NEOVM_BINARY_PATH / NEOMACS_BIN
+# (both exported by CI for the runtime artifact) or the workspace's target/release-fast/neomacs, and a
+# missing editor fails with the actionable build message rather than silently skipping.
+# The [[profile.default.scripts]] filter further down still excludes this test from the memory-limit
+# wrapper: the wrapper's RLIMIT_AS cap makes pthread_create fail with EAGAIN at a few hundred green
+# threads (SOAK-FINDING #1), and the launcher applies its own per-row sandbox budget instead.
+test-threads = 24
+
+# Many tests use the bootstrap evaluator (which loads 122 .el files)
+# even without "bootstrap" in their name. On a clean tree, the first
+# bootstrap-heavy test may legitimately create the shared pdump cache,
+# mirroring GNU's bootstrap-emacs/bootstrap-emacs.pdmp build step. That cold
+# path can exceed 300s in debug builds, so keep the watchdog above the cold
+# bootstrap time while still catching real hangs.
+slow-timeout = { period = "600s", terminate-after = 1, grace-period = "0s" }
+
+# Apply memory limit to all tests EXCEPT the real GUI smoke, GUI clients and
+# child-frame animation cases: those spawn a full GUI neomacs (wgpu + Vulkan
+# software rasterizer). llvmpipe's virtual address-space reservations depend on
+# the ambient driver closure (nextest's LD_LIBRARY_PATH can select a mesa whose
+# per-thread VA reservations blow an 8GB RLIMIT_AS, failing pthread_create
+# with EAGAIN). The guardrail exists for unit-test allocation backtraces,
+# not for constraining a spawned production GUI stack. These files are now
+# modules of the gui binary, so match their module prefixes instead of the
+# former per-file binary IDs.
+#
+# The thread soak is the same case one level deeper: it drives a spawned
+# production editor with up to 300 Lisp threads, and their stacks are virtual
+# address-space reservations. Under the 8GB RLIMIT_AS the editor's baseline VA
+# plus 300 thread stacks crosses the cap and pthread_create fails with EAGAIN
+# (measured: RLIMIT_AS 8589934592, RLIMIT_NPROC 384632, child RSS ~7MB, cgroup
+# max/oom events 0 — P11 soak finding). The editor also needs the real
+# environment a shipped editor has, so the soak runs outside this guardrail;
+# its own per-scenario SANDBOX_MEM_GB budget bounds RSS instead.
+[[profile.default.scripts]]
+filter = 'not test(/compile_contracts$/) and not (package(neomacs-gui-tests) and (test(~real_gui_smoke::) or test(~neomacsclient_frames::) or test(~child_frame_animation::) or test(~presentation_pacing_receipts::))) and not (package(neovm-core) and test(=thread_soak::soak))'
+# `prlimit` is a Linux util-linux executable, not a generic Unix interface.
+# macOS is cfg(unix) too, but has no `prlimit`; selecting by the actual host OS
+# keeps hosted native tests executable instead of failing before test startup.
+platform = { host = "cfg(target_os = \"linux\")" }
+run-wrapper = 'memory-limit'
+
+[[profile.default.scripts]]
+filter = 'test(/compile_contracts$/)'
+platform = { host = "cfg(target_os = \"linux\")" }
+run-wrapper = 'compiler-memory-limit'
+
+# Start both editor adapters once before package parity cases are dispatched.
+# Harness contract tests use fake runtimes, and source-lock tests only parse
+# embedded manifests, so both remain independent of a release Neomacs build.
+[[profile.default.scripts]]
+filter = 'package(neomacs-melpa-tests) and not (test(~parity_tests::harness_contract::) or test(~source_lock::tests::))'
+platform = { host = "cfg(unix)" }
+setup = 'melpa-infra-preflight'
+
+# Package-TUI scenarios use MelpaSandbox::new_with_short_home. They do not
+# need a checkout-rooted cache, so they do not take melpa-infra-preflight.
+# Attaching that refusing setup here cancels the whole TUI suite when
+# CARGO_TARGET_DIR points outside the checkout.
+
+# Compile-fail contract runners (feature `contract-fixtures`). Each runner
+# drives trybuild, which builds one scratch fixture project behind a single
+# project lock and compiles the neovm-core dependency tree into it on a cold
+# cache. They no longer reserve the whole pool: concurrent runners queue on
+# that project lock, and their watchdog clock runs while they wait. The 900s
+# watchdog (x2) covers a cold fixture build plus that queueing; if it trips
+# while queued, raise the watchdog, not the reservation. Kept first: for each
+# setting the first matching override wins.
+[[profile.default.overrides]]
+filter = 'test(/compile_contracts$/)'
+slow-timeout = { period = "900s", terminate-after = 2, grace-period = "0s" }
+
+# Minimax oracle cases intentionally evaluate game trees in both Neomacs
+# and GNU Emacs.  The exhaustive tic-tac-toe forms can legitimately exceed
+# the package-wide 60s watchdog during a full parallel run, so keep a
+# widened 120s watchdog while running in parallel with the rest of the suite.
+[[profile.default.overrides]]
+filter = 'package(neovm-oracle-tests) and test(minimax)'
+slow-timeout = { period = "120s", terminate-after = 1 }
+
+# A few oracle families are legitimately heavy rather than hung: the
+# ucs-normalize cases load the full Unicode normalization tables in BOTH
+# Neomacs and GNU, and the exhaustive proptest comparisons run many forms per
+# test. Give them the same 120s ceiling as minimax (matched first, so it wins
+# over the general oracle override below) while running in parallel. If one
+# still exceeds 120s, that is a real performance regression to investigate, not
+# a watchdog to widen further.
+[[profile.default.overrides]]
+filter = 'package(neovm-oracle-tests) and (test(ucs_normalize) or test(oracle_prop_compare_mixed_int_float) or test(oracle_prop_consp_atom_listp))'
+slow-timeout = { period = "120s", terminate-after = 1 }
+
+# The full regex sweep evaluates roughly 54k generated cases in 180 release
+# Neomacs subprocesses. Keep the widened 120s watchdog while letting it run
+# in parallel with other oracle tests.
+[[profile.default.overrides]]
+filter = 'package(neovm-oracle-tests) and test(regex_parity_proptest_full)'
+slow-timeout = { period = "120s", terminate-after = 1 }
+
+# The two expanded-cache replay tests each run TWO full partial bootstraps (the
+# replay is the point: the second load must reproduce the first), source-loading
+# 73 and 82 loadup files respectively with no compiled or pdumped shortcut.
+# Measured on an otherwise idle machine: 134s (oclosure) and 144s (nadvice);
+# 220s for the same nadvice test with other builds running. They are heavy, not
+# hung, and the profile-wide 600s watchdog trips on them only under parallel
+# build load.
+#
+# More than half of each run is one file: lisp/ldefs-boot.el costs 45-68s per
+# bootstrap. That file is 1.6MB with 1369 non-ASCII bytes, so SCHARS != SBYTES
+# and LispString's byte<->char conversion fast path is off; the loader then pays
+# an O(n) scan from string start per top-level form, which is quadratic over the
+# file. A profile of the nadvice test attributes ~48% of all cycles to
+# `count_lead_bytes` under those conversions. Confirmed by scaling: an all-ASCII
+# synthetic autoload file loads linearly (1000 to 8000 forms, 0.026s -> 0.121s
+# release) while the same file with one non-ASCII char per form goes superlinear
+# (0.034s -> 0.917s). Fixing that in the loader is an engine change, tracked
+# separately -- it would speed up every bootstrap-heavy test, not just these two.
+#
+# Widen the watchdog for these two rather than reserving pool slots for them:
+# the contention comes from processes outside nextest's
+# control, and serializing two ~140s tests would add minutes of otherwise-idle
+# time to every full run. 1200s keeps a bounded watchdog with room over the
+# worst observed 220s. If one exceeds 1200s, that is a real regression.
+[[profile.default.overrides]]
+filter = 'package(neovm-core) and (test(expanded_cache_replay_preserves_nadvice_eval_and_compile_helpers) or test(expanded_cache_replay_preserves_oclosure_define_class_registration))'
+slow-timeout = { period = "1200s", terminate-after = 1 }
+
+# Every inline-call matrix arm is a separate test, using the ordinary
+# 60s oracle watchdog below. No aggregate-matrix allowance is needed.
+
+# The generative window-tree property replays whole operation SEQUENCES in both
+# engines, so one "test" is hundreds of paired subprocess runs — the 60s
+# single-form budget below does not apply. Listed first so it wins over the
+# package-wide rule. Scale with NEOVM_WINDOW_PROP_CASES.
+[[profile.default.overrides]]
+filter = 'test(oracle_prop_window_tree_survives_random_operation_sequences)'
+slow-timeout = { period = "1800s", terminate-after = 1 }
+
+# Native grammar cases provision pinned repositories and compile shared
+# libraries before running two editor probes. The real JSON node row is the
+# same two-editor probe and measures about 97s, so it shares this budget
+# instead of the 60s single-form slot below.
+[[profile.default.overrides]]
+filter = 'package(neovm-oracle-tests) and (test(~treesit_grammar_loading::) or test(=oracle_treesit_real_node::real_json_node_keeps_type_and_parser_through_gc_and_deletion))'
+slow-timeout = { period = "960s", terminate-after = 1 }
+
+# Oracle tests compare neomacs against GNU Emacs — single-form hangs
+# should be caught quickly instead of wasting 10 minutes.
+[[profile.default.overrides]]
+filter = 'package(neovm-oracle-tests)'
+slow-timeout = { period = "60s", terminate-after = 1 }
+
+# Package ecosystem tests launch full editor subprocesses. Package-cache
+# preparation uses a cross-process lock, so these tests can use the profile's
+# normal parallel scheduling. The harness gives each editor its own timeout and
+# phase-specific diagnostics; Nextest's watchdog remains wider so those
+# diagnostics arrive first.
+[[profile.default.overrides]]
+filter = 'package(neomacs-melpa-tests)'
+slow-timeout = { period = "960s", terminate-after = 1 }
+
+# Native backend tests contain their own bounded event waits and must also
+# prove that worker shutdown cannot deadlock after an assertion failure.
+[[profile.default.overrides]]
+filter = 'package(neovm-core) and test(native_runtime_test)'
+slow-timeout = { period = "30s", terminate-after = 1, grace-period = "0s" }
+
+# A signature-exact GNU ime miss is non-fatal, so its ::warning:: line has to
+# reach the step log on success. GitHub Actions only annotates lines it sees.
+[[profile.default.overrides]]
+filter = 'test(fcitx5_fullwidth_punctuation_is_text_and_f13_stays_a_key)'
+success-output = "immediate-final"
+
+# Executable lookup failures use a minimal evaluator and local fixtures. No
+# child should start; catch a blocked host lookup promptly, with the case name
+# emitted through tracing rather than consuming the bootstrap-wide watchdog.
+[[profile.default.overrides]]
+filter = 'package(neovm-core) and test(=emacs_core::process::tests::call_process_program_resolution_errors_match_gnu_report_file_error)'
+slow-timeout = { period = "30s", terminate-after = 1, grace-period = "0s" }
+
+# ThreadSanitizer profile used by `scripts/ci/run-tsan-parallel-rows.sh`:
+# overrides `profile.default`'s 8GB RLIMIT_AS wrapper because TSan requires
+# unrestricted virtual address space for shadow memory.
+[profile.tsan]
+test-threads = 8
+slow-timeout = { period = "600s", terminate-after = 1, grace-period = "0s" }
+
+[[profile.tsan.scripts]]
+filter = 'all()'
+platform = { host = "cfg(target_os = \"linux\")" }
+run-wrapper = 'tsan-no-rlimit'
