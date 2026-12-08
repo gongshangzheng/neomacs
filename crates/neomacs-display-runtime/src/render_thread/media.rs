@@ -131,6 +131,7 @@ impl RenderApp {
     fn expanded_terminal_glyphs_for_frame(
         frame: &FrameGlyphBuffer,
         terminal_contents: &HashMap<crate::terminal::TerminalId, crate::terminal::TerminalContent>,
+        terminal_symbol_fonts: &HashMap<crate::terminal::TerminalId, String>,
     ) -> (Vec<FrameGlyph>, FrameFaceMap) {
         let default_font = frame.default_resolved_font();
         let (cell_w, cell_h, ascent) = terminal_cell_metrics(frame, default_font);
@@ -193,6 +194,7 @@ impl RenderApp {
                 theme_bg,
                 TerminalPaintTarget::DETACHED_TEXT,
                 1.0,
+                terminal_symbol_fonts.get(&terminal_id).map(String::as_str),
                 &mut extra_glyphs,
                 &mut extra_faces,
             );
@@ -210,14 +212,19 @@ impl RenderApp {
             crate::terminal::TerminalId,
             crate::terminal::TerminalDisplayTarget,
         >,
+        terminal_symbol_fonts: &HashMap<crate::terminal::TerminalId, String>,
     ) -> TerminalExpansion {
-        let (extra_glyphs, extra_faces) =
-            Self::expanded_terminal_glyphs_for_frame(frame, terminal_contents);
+        let (extra_glyphs, extra_faces) = Self::expanded_terminal_glyphs_for_frame(
+            frame,
+            terminal_contents,
+            terminal_symbol_fonts,
+        );
         let (window_glyphs, window_faces) = Self::expanded_window_terminals_for_frame(
             frame,
             ordered_terminal_ids,
             terminal_contents,
             terminal_targets,
+            terminal_symbol_fonts,
         );
         let mut expansion = TerminalExpansion::new(extra_glyphs, extra_faces);
         expansion.merge(TerminalExpansion::new(window_glyphs, window_faces));
@@ -252,6 +259,7 @@ impl RenderApp {
             crate::terminal::TerminalId,
             crate::terminal::TerminalDisplayTarget,
         >,
+        terminal_symbol_fonts: &HashMap<crate::terminal::TerminalId, String>,
     ) -> (Vec<FrameGlyph>, FrameFaceMap) {
         let mut glyphs = Vec::new();
         let mut faces = rustc_hash::FxHashMap::default();
@@ -313,6 +321,7 @@ impl RenderApp {
                     theme_bg,
                     paint,
                     1.0,
+                    terminal_symbol_fonts.get(id).map(String::as_str),
                     &mut glyphs,
                     &mut faces,
                 );
@@ -768,6 +777,14 @@ impl RenderApp {
             .copied()
             .filter_map(|id| self.terminal_manager.get(id).map(|view| (id, view.target)))
             .collect();
+        let terminal_symbol_fonts: HashMap<_, _> = terminal_ids
+            .iter()
+            .copied()
+            .filter_map(|id| {
+                let family = self.terminal_manager.get(id)?.symbol_family.clone()?;
+                Some((id, family))
+            })
+            .collect();
 
         // Render floating terminals
         let mut float_glyphs = Vec::new();
@@ -819,6 +836,7 @@ impl RenderApp {
                         theme_bg,
                         TerminalPaintTarget::FLOATING,
                         view.float_opacity,
+                        view.symbol_family.as_deref(),
                         &mut float_glyphs,
                         &mut float_faces,
                     );
@@ -841,6 +859,7 @@ impl RenderApp {
                             &terminal_ids,
                             &terminal_contents,
                             &terminal_targets,
+                            &terminal_symbol_fonts,
                         )
                     })
                     .unwrap_or_default();
@@ -874,6 +893,7 @@ impl RenderApp {
         ascent: f32,
         font_size: f32,
         default_font: Option<&ResolvedFont>,
+        symbol_family: Option<&str>,
         theme_fg: Color,
         theme_bg: Color,
         paint: TerminalPaintTarget,
@@ -936,8 +956,16 @@ impl RenderApp {
                     continue;
                 }
 
-                let style = TerminalCellStyle::from_flags(cell.flags);
-                let face_id = intern_terminal_cell_face(faces, fg, style, font_size, default_font);
+                let style = TerminalCellStyle::from_flags(cell.flags)
+                    .with_symbol(symbol_family.is_some() && is_symbol_code_point(cell.c));
+                let face_id = intern_terminal_cell_face(
+                    faces,
+                    fg,
+                    style,
+                    font_size,
+                    default_font,
+                    symbol_family,
+                );
                 out.push(FrameGlyph::Char {
                     window_id: paint.window_id,
                     row_role: paint.row_role,
@@ -1012,13 +1040,15 @@ impl RenderApp {
                             theme_bg,
                         );
                     } else {
-                        let style = TerminalCellStyle::from_flags(cell.flags);
+                        let style = TerminalCellStyle::from_flags(cell.flags)
+                            .with_symbol(symbol_family.is_some() && is_symbol_code_point(cell.c));
                         let face_id = intern_terminal_cell_face(
                             faces,
                             theme_bg,
                             style,
                             font_size,
                             default_font,
+                            symbol_family,
                         );
                         out.push(FrameGlyph::Char {
                             window_id: paint.window_id,
@@ -1062,6 +1092,17 @@ struct TerminalCellStyle {
     italic: bool,
     underline: bool,
     strike: bool,
+    /// The cell holds a symbol (PUA) code point that must resolve through the
+    /// terminal's symbol family rather than the frame font's fallback chain.
+    symbol: bool,
+}
+
+/// Private Use Area code points: where Nerd Font icons live. A frame font has
+/// no glyph there, and its platform fallback chain lands in a CJK font that
+/// maps the same code points to unrelated CJK glyphs.
+#[cfg(feature = "neo-term")]
+fn is_symbol_code_point(c: char) -> bool {
+    ('\u{E000}'..='\u{F8FF}').contains(&c) || c >= '\u{F0000}'
 }
 
 #[cfg(feature = "neo-term")]
@@ -1074,7 +1115,14 @@ impl TerminalCellStyle {
             italic: flags.contains(CellFlags::ITALIC),
             underline: flags.contains(CellFlags::UNDERLINE),
             strike: flags.contains(CellFlags::STRIKEOUT),
+            symbol: false,
         }
+    }
+
+    /// A cell is a symbol only when a symbol family exists to draw it: without
+    /// one the face stays identical to the plain cell face.
+    fn with_symbol(self, symbol: bool) -> Self {
+        Self { symbol, ..self }
     }
 
     fn packed_bits(self) -> u32 {
@@ -1082,6 +1130,7 @@ impl TerminalCellStyle {
             | ((self.italic as u32) << 1)
             | ((self.underline as u32) << 2)
             | ((self.strike as u32) << 3)
+            | ((self.symbol as u32) << 4)
     }
 
     fn face_attributes(self) -> FaceAttributes {
@@ -1249,10 +1298,11 @@ fn intern_terminal_cell_face(
     style: TerminalCellStyle,
     font_size: f32,
     default_font: Option<&ResolvedFont>,
+    symbol_family: Option<&str>,
 ) -> FaceId {
     let mut face_id = terminal_cell_face_candidate_id(fg, style);
     loop {
-        let face = terminal_cell_face(face_id, fg, style, font_size, default_font);
+        let face = terminal_cell_face(face_id, fg, style, font_size, default_font, symbol_family);
         match faces.get(&face_id) {
             Some(existing) if existing == &face => return face_id,
             Some(_) => face_id = next_terminal_face_id(face_id),
@@ -1276,15 +1326,23 @@ fn terminal_cell_face(
     style: TerminalCellStyle,
     font_size: f32,
     default_font: Option<&ResolvedFont>,
+    symbol_family: Option<&str>,
 ) -> Face {
     let underline_style = if style.underline {
         UnderlineStyle::from_gnu_code(1).unwrap_or_default()
     } else {
         UnderlineStyle::None
     };
-    let font_family = default_font
-        .map(|font| std::sync::Arc::from(font.family.as_str()))
-        .unwrap_or_else(neomacs_display_protocol::face::default_font_family);
+    // A symbol cell resolves from the symbol family alone: neither the frame
+    // font's file identity nor its resolved id may leak in, or the renderer
+    // would replay the very font that lacks the glyph.
+    let symbol_family = symbol_family.filter(|_| style.symbol);
+    let font_family = match symbol_family {
+        Some(family) => std::sync::Arc::from(family),
+        None => default_font
+            .map(|font| std::sync::Arc::from(font.family.as_str()))
+            .unwrap_or_else(neomacs_display_protocol::face::default_font_family),
+    };
     Face {
         id: face_id,
         tty_space_identity: neomacs_display_protocol::face::TtySpaceIdentity::Unknown,
@@ -1310,15 +1368,23 @@ fn terminal_cell_face(
         box_border_style: neomacs_display_protocol::face::BoxBorderStyle::Solid,
         box_border_speed: 1.0,
         box_color2: None,
-        font_file_path: default_font
-            .and_then(|font| font.identity.file_path.as_deref().map(std::sync::Arc::from)),
+        font_file_path: if symbol_family.is_some() {
+            None
+        } else {
+            default_font
+                .and_then(|font| font.identity.file_path.as_deref().map(std::sync::Arc::from))
+        },
         font_ascent: default_font.map_or(0, |font| font.ascent_px.round() as i32),
         font_descent: default_font.map_or(0, |font| font.descent_px.round() as i32),
         underline_position: 1,
         underline_thickness: 1,
         background_gradient: None,
         lisp_name: None,
-        default_resolved_font_id: style.font_binding(default_font).exact_id(),
+        default_resolved_font_id: if symbol_family.is_some() {
+            None
+        } else {
+            style.font_binding(default_font).exact_id()
+        },
         stipple: None,
         underline_placement: neomacs_display_protocol::face::UnderlinePosition::default(),
         font_foundry: None,

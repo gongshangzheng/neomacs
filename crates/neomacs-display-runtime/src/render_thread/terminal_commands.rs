@@ -105,6 +105,14 @@ impl RenderApp {
                     }
                 }
             }
+            TerminalCommand::TerminalSetSymbolFont { id, family } => {
+                if let Some(view) = self.terminal_manager.get_mut(id)
+                    && view.symbol_family != family
+                {
+                    view.symbol_family = family;
+                    self.invalidate_terminal_scene();
+                }
+            }
         }
     }
 }

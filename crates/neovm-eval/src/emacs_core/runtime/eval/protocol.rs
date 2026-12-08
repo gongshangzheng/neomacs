@@ -1094,6 +1094,12 @@ pub trait DisplayHost {
         &self,
         _id: TerminalId,
         _palette: Option<[[u8; 3]; 16]>,
+    );
+    /// Set the family that renders the terminal's symbol (PUA) cells.
+    fn set_terminal_symbol_font(
+        &self,
+        _id: TerminalId,
+        _family: Option<String>,
     ) -> Result<(), String> {
         Err("neo-term is unsupported by this display host".to_owned())
     }

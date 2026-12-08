@@ -3868,6 +3868,18 @@ impl DisplayHost for PrimaryWindowDisplayHost {
         )
     }
 
+    fn set_terminal_symbol_font(
+        &self,
+        id: TerminalId,
+        family: Option<String>,
+    ) -> Result<(), String> {
+        self.terminal_state.require_active(id)?;
+        self.send_render_command(
+            RenderCommand::Terminal(TerminalCommand::TerminalSetSymbolFont { id, family }),
+            "failed to queue terminal symbol font",
+        )
+    }
+
     #[cfg(feature = "neo-term")]
     fn terminal_text(&self, id: TerminalId) -> Result<Option<String>, String> {
         self.terminal_state.visible_text(id)

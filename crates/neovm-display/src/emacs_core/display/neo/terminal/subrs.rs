@@ -1,6 +1,6 @@
 //! Native Lisp declarations for compositor-owned terminals.
 
-use super::{create, destroy, get_text, resize, set_float, set_palette, write};
+use super::{create, destroy, get_text, resize, set_float, set_palette, set_symbol_font, write};
 use neovm_eval::emacs_core::subr::{FixedMin1, FixedMin2, FixedMin3, FixedMin4, SubrSpec};
 
 neovm_eval::emacs_core::subr::define_subrs! {
@@ -32,6 +32,8 @@ neovm_eval::emacs_core::subr::define_subrs! {
     neovm_eval::emacs_core::subr::world_subr!(SubrSpec::fixed2(
         "neomacs-terminal-set-palette",
         |ctx, fixed_arg_0, fixed_arg_1| set_palette(ctx, ::std::vec![fixed_arg_0, fixed_arg_1]),
+        "neomacs-terminal-set-symbol-font",
+        |ctx, fixed_arg_0, fixed_arg_1| set_symbol_font(ctx, ::std::vec![fixed_arg_0, fixed_arg_1]),
         FixedMin2::Two,
     )),
     neovm_eval::emacs_core::subr::world_subr!(SubrSpec::fixed1(
