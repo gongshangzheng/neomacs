@@ -25,6 +25,10 @@ enum TerminalHostEvent {
         id: TerminalId,
         palette: Option<[[u8; 3]; 16]>,
     },
+    SymbolFont {
+        id: TerminalId,
+        family: Option<String>,
+    },
     Destroy {
         id: TerminalId,
     },
@@ -80,6 +84,18 @@ impl DisplayHost for RecordingTerminalDisplayHost {
         Ok(())
     }
 
+    fn set_terminal_symbol_font(
+        &self,
+        id: TerminalId,
+        family: Option<String>,
+    ) -> Result<(), String> {
+        self.events
+            .lock()
+            .expect("terminal host events")
+            .push(TerminalHostEvent::SymbolFont { id, family });
+        Ok(())
+    }
+
     fn destroy_terminal(&self, id: TerminalId) -> Result<(), String> {
         self.events
             .lock()
@@ -127,6 +143,7 @@ fn public_terminal_builtins_route_typed_requests_through_the_display_host() {
            neomacs-terminal-destroy
            neomacs-terminal-set-float
            neomacs-terminal-set-palette
+           neomacs-terminal-set-symbol-font
            neomacs-terminal-get-text))
  (let ((id (neomacs-terminal-create 80 24 2 "/bin/sh")))
    (list id
@@ -139,6 +156,8 @@ fn public_terminal_builtins_route_typed_requests_through_the_display_host() {
              "#555555" "#ff5555" "#55ff55" "#ffff55"
              "#5555ff" "#ff55ff" "#55ffff" "#ffffff"))
          (neomacs-terminal-set-palette id nil)
+         (neomacs-terminal-set-symbol-font id "Agave Nerd Font Mono")
+         (neomacs-terminal-set-symbol-font id nil)
          (neomacs-terminal-get-text id)
          (neomacs-terminal-destroy id)
          (condition-case err
@@ -151,15 +170,17 @@ fn public_terminal_builtins_route_typed_requests_through_the_display_host() {
     let outer = list_to_vec(&result).expect("outer result list");
     assert_eq!(
         list_to_vec(&outer[0]).expect("fboundp result list"),
-        vec![Value::T; 7]
+        vec![Value::T; 8]
     );
     let values = list_to_vec(&outer[1]).expect("workflow result list");
     assert_eq!(values[0], Value::fixnum(41));
-    assert_eq!(&values[1..5], &[Value::T, Value::T, Value::T, Value::T]);
-    assert_eq!(values[5], Value::T);
-    assert_eq!(values[6].as_utf8_str(), Some("ready\n$"));
-    assert_eq!(values[7], Value::T);
-    assert_eq!(values[8], Value::symbol("error"));
+    assert_eq!(
+        &values[1..8],
+        &[Value::T, Value::T, Value::T, Value::T, Value::T, Value::T, Value::T]
+    );
+    assert_eq!(values[8].as_utf8_str(), Some("ready\n$"));
+    assert_eq!(values[9], Value::T);
+    assert_eq!(values[10], Value::symbol("error"));
 
     assert_eq!(
         *host.events.lock().expect("terminal host events"),
@@ -211,6 +232,14 @@ fn public_terminal_builtins_route_typed_requests_through_the_display_host() {
             TerminalHostEvent::Palette {
                 id: TerminalId::new(41).unwrap(),
                 palette: None,
+            },
+            TerminalHostEvent::SymbolFont {
+                id: TerminalId::new(41).unwrap(),
+                family: Some("Agave Nerd Font Mono".to_owned()),
+            },
+            TerminalHostEvent::SymbolFont {
+                id: TerminalId::new(41).unwrap(),
+                family: None,
             },
             TerminalHostEvent::Destroy {
                 id: TerminalId::new(41).unwrap(),
@@ -264,6 +293,7 @@ fn invalid_lisp_terminal_values_never_reach_the_display_host() {
         "(neomacs-terminal-set-palette 41 (make-list 15 \"#000000\"))",
         "(neomacs-terminal-set-palette 41 (make-list 16 \"red\"))",
         "(neomacs-terminal-set-palette 41 (make-list 16 \"#gg0000\"))",
+        "(neomacs-terminal-set-symbol-font 41 7)",
     ] {
         let guarded = format!("(condition-case err {form} (error (car err)))");
         let result = eval.eval_str(&guarded).expect("condition-case result");

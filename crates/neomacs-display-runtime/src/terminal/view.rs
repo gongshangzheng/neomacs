@@ -132,6 +132,9 @@ pub(crate) struct TerminalView {
     /// The 16 ANSI colors this terminal draws.  Starts as xterm's defaults so
     /// a terminal without a theme palette renders exactly as before.
     pub palette: [Color; 16],
+    /// Family reserved for symbol (PUA) cells, so icon code points resolve
+    /// through a Nerd Font instead of a CJK font's Private Use glyphs.
+    pub symbol_family: Option<String>,
 }
 
 struct PtySession {
@@ -358,6 +361,7 @@ impl TerminalView {
             float_y: 0.0,
             float_opacity: 1.0,
             palette: *super::colors::DEFAULT_PALETTE,
+            symbol_family: None,
         })
     }
 

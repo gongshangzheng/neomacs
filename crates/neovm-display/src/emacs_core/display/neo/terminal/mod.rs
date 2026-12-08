@@ -34,6 +34,7 @@ enum TerminalOperation {
     Destroy,
     SetFloat,
     SetPalette,
+    SetSymbolFont,
     GetText,
 }
 
@@ -46,6 +47,7 @@ impl Display for TerminalOperation {
             Self::Destroy => "neomacs-terminal-destroy",
             Self::SetFloat => "neomacs-terminal-set-float",
             Self::SetPalette => "neomacs-terminal-set-palette",
+            Self::SetSymbolFont => "neomacs-terminal-set-symbol-font",
             Self::GetText => "neomacs-terminal-get-text",
         })
     }
@@ -248,6 +250,32 @@ fn set_palette(eval: &mut Context, args: Vec<Value>) -> EvalResult {
     };
     display_host(eval, OPERATION)?
         .set_terminal_palette(id, palette)
+        .map_err(terminal_error)?;
+    Ok(Value::T)
+}
+
+/// `(neomacs-terminal-set-symbol-font TERMINAL-ID FAMILY)`.
+///
+/// FAMILY is a font family name or nil. Symbol cells (the Private Use Area,
+/// where Nerd Font icons live) resolve from this family alone, because the
+/// frame font neither has those glyphs nor falls back to one that draws them.
+fn set_symbol_font(eval: &mut Context, args: Vec<Value>) -> EvalResult {
+    const OPERATION: TerminalOperation = TerminalOperation::SetSymbolFont;
+    let id = terminal_id(args[0], OPERATION)?;
+    let family = match args[1] {
+        value if value.is_nil() => None,
+        value => Some(
+            value
+                .as_lisp_string()
+                .ok_or_else(|| wrong_type("stringp", value))?
+                .as_utf8_str()
+                .ok_or_else(|| terminal_error(format!("{OPERATION}: FAMILY must be UTF-8")))?
+                .to_owned(),
+        ),
+    }
+    .filter(|family| !family.is_empty());
+    display_host(eval, OPERATION)?
+        .set_terminal_symbol_font(id, family)
         .map_err(terminal_error)?;
     Ok(Value::T)
 }

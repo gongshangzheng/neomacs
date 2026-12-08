@@ -797,6 +797,11 @@ pub enum TerminalCommand {
         id: crate::terminal::TerminalId,
         palette: Option<[[u8; 3]; 16]>,
     },
+    /// Set the family that renders symbol (PUA) cells
+    TerminalSetSymbolFont {
+        id: crate::terminal::TerminalId,
+        family: Option<String>,
+    },
 }
 
 /// UI overlay commands.

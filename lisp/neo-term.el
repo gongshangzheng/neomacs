@@ -55,6 +55,14 @@ colors are desaturated and re-lit to match the frame (see
 shouting pure red and magenta inside a muted theme."
   :type '(choice (const :tag "Follow theme" nil)
                  (repeat :tag "Palette" string))
+(defcustom neo-term-symbol-font nil
+  "Font family used for symbol (Private Use Area) cells.
+These are the code points icon fonts such as Nerd Fonts put glyphs in.
+When nil, the first family in `font-family-list' whose name contains
+\"Nerd Font\" is used; failing that the frame font is used unchanged,
+and a Private Use Area code point resolves through the frame font's
+fallback chain instead."
+  :type '(choice (const :tag "Detect Nerd Font" nil) string)
   :group 'neo-term)
 
 (defvar neo-term--terminals (make-hash-table :test 'eql)
@@ -76,6 +84,8 @@ shouting pure red and magenta inside a muted theme."
                   (terminal-id x y opacity))
 (declare-function neomacs-terminal-set-palette "neovm-core"
                   (terminal-id colors))
+(declare-function neomacs-terminal-set-symbol-font "neovm-core"
+                  (terminal-id family))
 (declare-function neomacs-terminal-get-text "neovm-core"
                   (terminal-id))
 
@@ -210,6 +220,15 @@ theme-fitted built-in palette, and finally the raw built-in palette."
       (neomacs-terminal-set-palette terminal-id (neo-term--palette))
     (error
      (message "neo-term: could not set palette: %s" (error-message-string err)))))
+(defun neo-term--symbol-font ()
+  "Return the family for symbol cells, or nil.
+Private Use Area code points (where Nerd Font icons live) have no glyph in
+the frame font, and its fallback chain reaches a CJK font that maps the
+same code points to unrelated CJK glyphs.  Naming the icon family keeps
+those cells on the font that actually has the icons."
+  (or neo-term-symbol-font
+      (cl-find-if (lambda (family) (string-match-p "Nerd Font\\|NF\\'" family))
+                  (font-family-list))))
 
 (defun neo-term--create (cols rows mode &optional shell)
   "Create a terminal.  MODE is 0=Window, 1=Inline, 2=Floating.
@@ -218,6 +237,7 @@ Returns terminal ID or nil on failure."
     (condition-case err
         (let ((id (neomacs-terminal-create cols rows mode shell-path)))
           (when (and id (> id 0))
+            (ignore-errors (neomacs-terminal-set-symbol-font id (neo-term--symbol-font)))
             (puthash id (list :id id :cols cols :rows rows :mode mode
                               :shell shell-path)
                      neo-term--terminals)
