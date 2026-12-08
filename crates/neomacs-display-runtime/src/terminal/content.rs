@@ -3,11 +3,16 @@
 //! Each frame, the render thread extracts a `TerminalContent` from the
 //! `rio_vt::crosswords::Crosswords` and converts cells to rendering
 //! primitives.
+//!
+//! Colors stay in the terminal's own [`AnsiColor`] space here.  The default
+//! foreground/background are theme properties of the *frame*, not of the
+//! terminal, so they are resolved at paint time in
+//! `render_thread::media::expand_terminal_cells` — resolving them during
+//! extraction would freeze the terminal on a palette captured before the
+//! frame was even built.
 
-use super::colors::ansi_to_color;
-use crate::core::types::Color;
-use rio_vt::config::colors::{AnsiColor, ColorRgb, NamedColor};
-use rio_vt::crosswords::pos::{Column, Line};
+use rio_vt::config::colors::{AnsiColor, NamedColor};
+use rio_vt::crosswords::pos::{Column, Line, Pos};
 use rio_vt::crosswords::square::{ContentTag, Square, Wide};
 use rio_vt::crosswords::style::{Style, StyleFlags as CellFlags};
 use rio_vt::crosswords::{Crosswords, Mode};
@@ -22,10 +27,17 @@ pub struct RenderCell {
     pub row: usize,
     /// Character to display (space for empty cells).
     pub c: char,
-    /// Foreground color.
-    pub fg: Color,
-    /// Background color.
-    pub bg: Color,
+    /// Zero-width marks belonging to `c` (combining accents, ZWJ sequences,
+    /// variation selectors).  `None` for the common single-codepoint cell.
+    pub composed: Option<Box<str>>,
+    /// Width in cells: 2 for double-width characters (CJK, emoji
+    /// presentation).  The trailing spacer cell of such a character is not
+    /// emitted at all.
+    pub width_cells: u8,
+    /// Foreground color in terminal color space.
+    pub fg: AnsiColor,
+    /// Background color in terminal color space.
+    pub bg: AnsiColor,
     /// Cell flags (bold, italic, underline, etc.).
     pub flags: CellFlags,
 }
@@ -48,10 +60,6 @@ pub struct TerminalContent {
     pub rows: usize,
     /// Cursor info.
     pub cursor: RenderCursor,
-    /// Default background color.
-    pub default_bg: Color,
-    /// Default foreground color.
-    pub default_fg: Color,
 }
 
 /// Resolve a square's fg color, bg color, and style flags. Squares store a
@@ -75,7 +83,7 @@ fn square_style(square: &Square, styles: &[Style]) -> (AnsiColor, AnsiColor, Cel
             let (r, g, b) = square.bg_rgb();
             (
                 AnsiColor::Named(NamedColor::Foreground),
-                AnsiColor::Spec(ColorRgb { r, g, b }),
+                AnsiColor::Spec(rio_vt::config::colors::ColorRgb { r, g, b }),
                 CellFlags::empty(),
             )
         }
@@ -89,36 +97,64 @@ impl TerminalContent {
         let num_lines = term.screen_lines();
         let styles = term.grid.styles();
 
-        let default_fg = Color::WHITE;
-        let default_bg = Color::BLACK;
-
         let mut cells = Vec::with_capacity(num_cols * num_lines);
 
         for row_idx in 0..num_lines {
-            let row = &term.grid[Line(row_idx as i32)];
+            let line = Line(row_idx as i32);
+            let row = &term.grid[line];
             for col_idx in 0..num_cols {
                 let square = &row[Column(col_idx)];
 
-                // Skip wide char spacers (second cell of double-width character)
-                if matches!(square.wide(), Wide::Spacer | Wide::LeadingSpacer) {
-                    continue;
-                }
-
-                let c = match square.c() {
-                    '\0' => ' ',
-                    c => c,
+                let width_cells = match square.wide() {
+                    // The trailing half of a double-width character: the
+                    // leading cell already carries the glyph and both columns.
+                    Wide::Spacer | Wide::LeadingSpacer => continue,
+                    Wide::Wide => 2,
+                    Wide::Narrow => 1,
                 };
 
                 let (sq_fg, sq_bg, flags) = square_style(square, styles);
-                let fg = ansi_to_color(&sq_fg, &default_fg, &default_bg);
-                let bg = ansi_to_color(&sq_bg, &default_fg, &default_bg);
+
+                // A background-only square reuses the codepoint bits for its
+                // color, so reading `Square::c` there would invent a character
+                // (often a control codepoint that renders as nothing).
+                let is_text = matches!(square.content_tag(), ContentTag::Codepoint);
+                let (c, composed) = if is_text {
+                    let text: String = term
+                        .grid
+                        .cell_text(Pos::new(line, Column(col_idx)))
+                        .collect();
+                    let mut chars = text.chars();
+                    let base = match chars.next() {
+                        Some('\0') | None => ' ',
+                        Some(base) => base,
+                    };
+                    let marks: String = chars.collect();
+                    // The renderer substitutes `composed` for `char` when it
+                    // looks the glyph up, so the cluster has to carry the base
+                    // codepoint as well; marks alone would draw a floating
+                    // accent and drop the letter.
+                    let composed = if marks.is_empty() {
+                        None
+                    } else {
+                        let mut cluster = String::with_capacity(base.len_utf8() + marks.len());
+                        cluster.push(base);
+                        cluster.push_str(&marks);
+                        Some(cluster.into_boxed_str())
+                    };
+                    (base, composed)
+                } else {
+                    (' ', None)
+                };
 
                 cells.push(RenderCell {
                     col: col_idx,
                     row: row_idx,
                     c,
-                    fg,
-                    bg,
+                    composed,
+                    width_cells,
+                    fg: sq_fg,
+                    bg: sq_bg,
                     flags,
                 });
             }
@@ -136,8 +172,6 @@ impl TerminalContent {
             cols: num_cols,
             rows: num_lines,
             cursor,
-            default_bg,
-            default_fg,
         }
     }
 }
@@ -163,16 +197,18 @@ pub fn extract_text<T: EventListener>(
         };
 
         if row < num_lines {
-            let line = &term.grid[Line(row as i32)];
+            let line = Line(row as i32);
             for col in col_start..=col_end {
                 if col < num_cols {
-                    let square = &line[Column(col)];
-                    if !matches!(square.wide(), Wide::Spacer | Wide::LeadingSpacer) {
-                        text.push(match square.c() {
-                            '\0' => ' ',
-                            c => c,
-                        });
+                    let square = &term.grid[line][Column(col)];
+                    if matches!(square.wide(), Wide::Spacer | Wide::LeadingSpacer) {
+                        continue;
                     }
+                    if !matches!(square.content_tag(), ContentTag::Codepoint) {
+                        text.push(' ');
+                        continue;
+                    }
+                    text.extend(term.grid.cell_text(Pos::new(line, Column(col))));
                 }
             }
         }

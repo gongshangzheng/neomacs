@@ -2,6 +2,7 @@ use super::*;
 use crate::core::frame_glyphs::FrameGlyphBuffer;
 use crate::core::types::Color;
 use crate::terminal::content::{RenderCell, RenderCursor, TerminalContent};
+use rio_vt::config::colors::{AnsiColor, NamedColor};
 use rio_vt::crosswords::style::StyleFlags as CellFlags;
 
 #[test]
@@ -25,8 +26,10 @@ fn terminal_glyph_expansion_uses_frame_metrics() {
                 col: 1,
                 row: 0,
                 c: 'x',
-                fg: Color::WHITE,
-                bg: Color::BLACK,
+                composed: None,
+                width_cells: 1,
+                fg: AnsiColor::Named(NamedColor::Foreground),
+                bg: AnsiColor::Named(NamedColor::Background),
                 flags: CellFlags::empty(),
             }],
             cols: 2,
@@ -36,8 +39,6 @@ fn terminal_glyph_expansion_uses_frame_metrics() {
                 row: 0,
                 visible: false,
             },
-            default_bg: Color::BLACK,
-            default_fg: Color::WHITE,
         },
     );
 
@@ -153,8 +154,6 @@ fn window_terminal_is_clipped_to_windows_displaying_its_owner_buffer() {
                 row: 0,
                 visible: false,
             },
-            default_bg: Color::BLACK,
-            default_fg: Color::WHITE,
         },
     )]);
     let targets = HashMap::from([(

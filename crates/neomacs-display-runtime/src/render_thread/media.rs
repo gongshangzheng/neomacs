@@ -137,6 +137,9 @@ impl RenderApp {
         let font_size = frame.font_pixel_size;
         let ascent = cell_h * 0.8;
         let default_font = frame.default_resolved_font();
+        // The terminal's default foreground/background are the frame's, so a
+        // theme change repaints the terminal with the rest of the editor.
+        let (theme_fg, theme_bg) = terminal_theme_colors(frame);
         let mut extra_glyphs = Vec::new();
         let mut extra_faces = rustc_hash::FxHashMap::default();
 
@@ -174,7 +177,7 @@ impl RenderApp {
                 y: *y,
                 width: *width,
                 height: *height,
-                bg: content.default_bg,
+                bg: theme_bg,
                 face_id: FaceId::new(0),
                 box_vertical_edges: Default::default(),
             });
@@ -188,6 +191,8 @@ impl RenderApp {
                 ascent,
                 font_size,
                 default_font,
+                theme_fg,
+                theme_bg,
                 TerminalPaintTarget::DETACHED_TEXT,
                 1.0,
                 &mut extra_glyphs,
@@ -256,6 +261,7 @@ impl RenderApp {
         let cell_h = frame.char_height;
         let ascent = cell_h * 0.8;
         let default_font = frame.default_resolved_font();
+        let (theme_fg, theme_bg) = terminal_theme_colors(frame);
 
         for id in ordered_terminal_ids {
             let Some(target) = terminal_targets.get(id) else {
@@ -294,7 +300,7 @@ impl RenderApp {
                     y: body.y,
                     width: body.width,
                     height: body.height,
-                    bg: content.default_bg,
+                    bg: theme_bg,
                     face_id: FaceId::new(0),
                     box_vertical_edges: Default::default(),
                 });
@@ -307,6 +313,8 @@ impl RenderApp {
                     ascent,
                     frame.font_pixel_size,
                     default_font,
+                    theme_fg,
+                    theme_bg,
                     paint,
                     1.0,
                     &mut glyphs,
@@ -647,19 +655,22 @@ impl RenderApp {
 
         // Get frame font metrics for terminal cell sizing.
         // These come from FRAME_COLUMN_WIDTH / FRAME_LINE_HEIGHT / FRAME_FONT->pixel_size.
-        let (cell_w, cell_h, font_size, default_font) = if let Some(frame) = self
+        let (cell_w, cell_h, font_size, default_font, theme_fg, theme_bg) = if let Some(frame) = self
             .frame_windows
             .primary_window()
             .and_then(|ws| ws.render.compositor.current_frame.as_ref())
         {
+            let (theme_fg, theme_bg) = terminal_theme_colors(frame);
             (
                 frame.char_width,
                 frame.char_height,
                 frame.font_pixel_size,
                 frame.default_resolved_font().cloned(),
+                theme_fg,
+                theme_bg,
             )
         } else {
-            (8.0, 16.0, 14.0, None)
+            (8.0, 16.0, 14.0, None, Color::WHITE, Color::BLACK)
         };
         let ascent = cell_h * 0.8;
 
@@ -771,7 +782,7 @@ impl RenderApp {
                     let width = content.cols as f32 * cell_w;
                     let height = content.rows as f32 * cell_h;
 
-                    let mut bg = content.default_bg;
+                    let mut bg = theme_bg;
                     bg.a = view.float_opacity;
                     float_glyphs.push(FrameGlyph::Stretch {
                         window_id: neomacs_display_protocol::types::DisplayWindowId::new(0),
@@ -803,6 +814,8 @@ impl RenderApp {
                         ascent,
                         font_size,
                         default_font.as_ref(),
+                        theme_fg,
+                        theme_bg,
                         TerminalPaintTarget::FLOATING,
                         view.float_opacity,
                         &mut float_glyphs,
@@ -860,6 +873,8 @@ impl RenderApp {
         ascent: f32,
         font_size: f32,
         default_font: Option<&ResolvedFont>,
+        theme_fg: Color,
+        theme_bg: Color,
         paint: TerminalPaintTarget,
         opacity: f32,
         out: &mut Vec<FrameGlyph>,
@@ -869,8 +884,15 @@ impl RenderApp {
             let cx = origin_x + cell.col as f32 * cell_w;
             let cy = origin_y + cell.row as f32 * cell_h;
 
-            if cell.bg != content.default_bg {
-                let mut bg = cell.bg;
+            // Colors stay in the terminal's palette until here, where the
+            // frame's own foreground/background resolve the terminal-default
+            // slots.  A cell only paints a rectangle when its background
+            // differs from the (theme-derived) terminal default.
+            let cell_fg = crate::terminal::colors::ansi_to_color(&cell.fg, &theme_fg, &theme_bg);
+            let cell_bg = crate::terminal::colors::ansi_to_color(&cell.bg, &theme_fg, &theme_bg);
+
+            if cell_bg != theme_bg {
+                let mut bg = cell_bg;
                 bg.a *= opacity;
                 out.push(FrameGlyph::Stretch {
                     window_id: paint.window_id,
@@ -880,13 +902,13 @@ impl RenderApp {
                         paint.window_id,
                         Px(cx),
                         Px(cy),
-                        Px(cell_w),
+                        Px(cell_w * f32::from(cell.width_cells)),
                         Px(cell_h),
                     ),
                     bidi_level: 0,
                     x: cx,
                     y: cy,
-                    width: cell_w,
+                    width: cell_w * f32::from(cell.width_cells),
                     height: cell_h,
                     bg,
                     face_id: FaceId::new(0),
@@ -895,10 +917,11 @@ impl RenderApp {
             }
 
             if cell.c != ' ' && cell.c != '\0' {
-                let mut fg = cell.fg;
+                let mut fg = cell_fg;
                 fg.a *= opacity;
                 let style = TerminalCellStyle::from_flags(cell.flags);
                 let face_id = intern_terminal_cell_face(faces, fg, style, font_size, default_font);
+                let width = cell_w * f32::from(cell.width_cells);
                 out.push(FrameGlyph::Char {
                     window_id: paint.window_id,
                     row_role: paint.row_role,
@@ -907,16 +930,16 @@ impl RenderApp {
                         paint.window_id,
                         Px(cx),
                         Px(cy),
-                        Px(cell_w),
+                        Px(width),
                         Px(cell_h),
                     ),
                     bidi_level: 0,
                     char: cell.c,
-                    composed: None,
+                    composed: cell.composed.clone(),
                     x: cx,
                     y: cy,
                     baseline: cy + ascent,
-                    width: cell_w,
+                    width,
                     height: cell_h,
                     ascent,
                     face_id,
@@ -925,22 +948,69 @@ impl RenderApp {
             }
         }
 
-        // Terminal cursor
+        // Terminal cursor: a filled block painted in the frame's foreground
+        // color, with the covered glyph re-drawn in the frame's background
+        // color (reverse video over one cell).
         if content.cursor.visible {
             let cx = origin_x + content.cursor.col as f32 * cell_w;
             let cy = origin_y + content.cursor.row as f32 * cell_h;
-            let mut fg = content.default_fg;
-            fg.a *= opacity;
-            out.push(FrameGlyph::Border {
+            let mut cursor_color = theme_fg;
+            cursor_color.a *= opacity;
+            out.push(FrameGlyph::Stretch {
                 window_id: paint.window_id,
                 row_role: paint.row_role,
                 clip_rect: paint.clip_rect,
+                slot_id: DisplaySlotId::from_pixels(
+                    paint.window_id,
+                    Px(cx),
+                    Px(cy),
+                    Px(cell_w),
+                    Px(cell_h),
+                ),
+                bidi_level: 0,
                 x: cx,
                 y: cy,
                 width: cell_w,
                 height: cell_h,
-                color: fg,
+                bg: cursor_color,
+                face_id: FaceId::new(0),
+                box_vertical_edges: Default::default(),
             });
+
+            let covered = content.cells.iter().find(|cell| {
+                cell.col == content.cursor.col && cell.row == content.cursor.row
+            });
+            if let Some(cell) = covered {
+                if cell.c != ' ' && cell.c != '\0' {
+                    let style = TerminalCellStyle::from_flags(cell.flags);
+                    let face_id =
+                        intern_terminal_cell_face(faces, theme_bg, style, font_size, default_font);
+                    let width = cell_w * f32::from(cell.width_cells);
+                    out.push(FrameGlyph::Char {
+                        window_id: paint.window_id,
+                        row_role: paint.row_role,
+                        clip_rect: paint.clip_rect,
+                        slot_id: DisplaySlotId::from_pixels(
+                            paint.window_id,
+                            Px(cx),
+                            Px(cy),
+                            Px(width),
+                            Px(cell_h),
+                        ),
+                        bidi_level: 0,
+                        char: cell.c,
+                        composed: cell.composed.clone(),
+                        x: cx,
+                        y: cy,
+                        baseline: cy + ascent,
+                        width,
+                        height: cell_h,
+                        ascent,
+                        face_id,
+                        box_vertical_edges: Default::default(),
+                    });
+                }
+            }
         }
     }
 }
@@ -1028,6 +1098,22 @@ impl TerminalFontBinding {
             Self::ResolveFromInheritedFamily => None,
         }
     }
+}
+
+/// The frame colors a terminal inherits: its default face foreground and the
+/// frame background. A frame that carries no default face gets a legible
+/// foreground chosen from its own background instead of a pinned white.
+#[cfg(feature = "neo-term")]
+fn terminal_theme_colors(frame: &FrameGlyphBuffer) -> (Color, Color) {
+    let bg = frame.background;
+    let fg = match frame.faces.get(&FaceId::new(0)) {
+        Some(face) => face.foreground,
+        None => {
+            let luma = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b;
+            if luma > 0.5 { Color::BLACK } else { Color::WHITE }
+        }
+    };
+    (fg, bg)
 }
 
 /// Deterministic candidate face id for a terminal cell's complete paint key.

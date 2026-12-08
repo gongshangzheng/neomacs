@@ -9,6 +9,8 @@ use neomacs_display_protocol::font::{
     ResolvedFontId, ResolvedFontIdentity,
 };
 #[cfg(feature = "neo-term")]
+use rio_vt::config::colors::{AnsiColor, NamedColor};
+#[cfg(feature = "neo-term")]
 use rio_vt::crosswords::style::StyleFlags as CellFlags;
 
 #[cfg(feature = "video")]
@@ -88,8 +90,10 @@ fn terminal_face_for_flags_and_font(
                 col: 0,
                 row: 0,
                 c: 'x',
-                fg: Color::WHITE,
-                bg: Color::BLACK,
+                composed: None,
+                width_cells: 1,
+                fg: AnsiColor::Named(NamedColor::Foreground),
+                bg: AnsiColor::Named(NamedColor::Background),
                 flags,
             }],
             cols: 1,
@@ -99,8 +103,6 @@ fn terminal_face_for_flags_and_font(
                 row: 0,
                 visible: false,
             },
-            default_bg: Color::BLACK,
-            default_fg: Color::WHITE,
         },
     )]);
 
@@ -188,8 +190,10 @@ fn terminal_face_interning_keeps_distinct_opacity_faces_distinct() {
             col: 0,
             row: 0,
             c: 'x',
-            fg: Color::WHITE,
-            bg: Color::BLACK,
+            composed: None,
+            width_cells: 1,
+            fg: AnsiColor::Named(NamedColor::Foreground),
+            bg: AnsiColor::Named(NamedColor::Background),
             flags: CellFlags::empty(),
         }],
         cols: 1,
@@ -199,8 +203,6 @@ fn terminal_face_interning_keeps_distinct_opacity_faces_distinct() {
             row: 0,
             visible: false,
         },
-        default_bg: Color::BLACK,
-        default_fg: Color::WHITE,
     };
     let mut glyphs = Vec::new();
     let mut faces = FrameFaceMap::default();
@@ -214,6 +216,8 @@ fn terminal_face_interning_keeps_distinct_opacity_faces_distinct() {
         14.0,
         18.0,
         None,
+        Color::WHITE,
+        Color::BLACK,
         TerminalPaintTarget::DETACHED_TEXT,
         1.0,
         &mut glyphs,
@@ -228,6 +232,8 @@ fn terminal_face_interning_keeps_distinct_opacity_faces_distinct() {
         14.0,
         18.0,
         None,
+        Color::WHITE,
+        Color::BLACK,
         TerminalPaintTarget::DETACHED_TEXT,
         0.5,
         &mut glyphs,
