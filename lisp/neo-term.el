@@ -54,7 +54,7 @@ colors are desaturated and re-lit to match the frame (see
 `neo-term--theme-fitted-palette'), which is what keeps a terminal from
 shouting pure red and magenta inside a muted theme."
   :type '(choice (const :tag "Follow theme" nil)
-                 (repeat :tag "Palette" string))
+                 (repeat :tag "Palette" string)))
 (defcustom neo-term-symbol-font nil
   "Font family used for symbol (Private Use Area) cells.
 These are the code points icon fonts such as Nerd Fonts put glyphs in.
