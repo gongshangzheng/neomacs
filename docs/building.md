@@ -449,6 +449,31 @@ cargo xtask fresh-build --profile release-fast
 cargo xtask fresh-build --profile release-fast --low-memory
 ```
 
+## Use the pinned toolchain, not the system one
+
+The repository pins Rust `1.96.1` in `rust-toolchain.toml`. On a machine where
+Homebrew's `cargo`/`rustc` (for example 1.92.0) comes first on `PATH`, the
+workspace refuses to build:
+
+```
+error: rustc 1.92.0 is not supported by the following packages:
+  cranelift-codegen@0.134.3 requires rustc 1.94.0
+  enum-map@3.1.0 requires rustc 1.95
+```
+
+Installing the pinned toolchain does not help by itself if `PATH` still selects
+Homebrew's binaries. Put the rustup shims first:
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"     # or the rustup install that has 1.96.1
+rustc --version                          # must print 1.96.1
+```
+
+On this machine the toolchain lives at `/Volumes/LEGION_PSSD/toolchain/cargo/bin`
+(`CARGO_HOME`/`RUSTUP_HOME` are `/Volumes/LEGION_PSSD/toolchain/*`), so
+`PATH="/Volumes/LEGION_PSSD/toolchain/cargo/bin:$PATH"` is what makes `cargo`,
+`cargo nextest`, and `xtask` agree on 1.96.1.
+
 ## Build hygiene: one `target/`, and when to trim it
 
 A release-fast build of this workspace is tens of gigabytes. It is worth that
