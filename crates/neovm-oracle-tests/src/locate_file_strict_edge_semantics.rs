@@ -72,3 +72,74 @@ fn oracle_locate_file_suffix_path_predicate_and_arity_edges() {
     ]];
     crate::common::assert_oracle_parity_expect(form, expect);
 }
+
+// UNATTESTED: no pinned GNU oracle is available in this checkout.  These
+// snapshots exercise the integer-predicate path against the GNU 31.1
+// `openp` source contract; they are not an oracle run.
+#[test]
+fn locate_file_integer_predicate_dynamic_permissions_and_directory_edges() {
+    let form = r#"
+(let* ((root (make-temp-file "neomacs-locate-integer-" t))
+       (d (expand-file-name "d" root))
+       (adir (expand-file-name "adir" d))
+       (exe (expand-file-name "exe" d))
+       (plain (expand-file-name "plain" d))
+       (rel (lambda (file) (and file (file-relative-name file root)))))
+  (unwind-protect
+      (progn
+        (make-directory d)
+        (make-directory adir)
+        (write-region "exe" nil exe nil 'silent)
+        (write-region "plain" nil plain nil 'silent)
+        (set-file-modes exe #o755)
+        (set-file-modes plain #o644)
+        (list
+         (funcall rel (locate-file "exe" (list d) nil 1))
+         (funcall rel (locate-file "plain" (list d) nil 1))
+         (funcall rel (locate-file "plain" (list d) nil 4))
+         (locate-file "adir" (list d) nil 1)
+         (progn (delete-file exe)
+                (locate-file "exe" (list d) nil 1))
+         (progn (write-region "exe" nil exe nil 'silent)
+                (set-file-modes exe #o755)
+                (funcall rel (locate-file "exe" (list d) nil 1)))
+         (funcall rel (locate-file "exe" (list d d) nil 1))))
+    (delete-directory root t)))
+"#;
+
+    let expect =
+        expect_test::expect![[r#""OK (\"d/exe\" nil \"d/plain\" nil nil \"d/exe\" \"d/exe\")""#]];
+    crate::common::assert_oracle_parity_expect(form, expect);
+}
+
+#[test]
+fn locate_file_integer_predicate_does_not_call_candidate_file_handler() {
+    let form = r#"
+(let* ((root (make-temp-file "neomacs-locate-handler-" t))
+       (d (expand-file-name "d" root))
+       (exe (expand-file-name "exe" d))
+       (handler-ops nil)
+       (handler (lambda (operation &rest args)
+                  (push operation handler-ops)
+                  (if (eq operation 'expand-file-name)
+                      (let ((file-name-handler-alist nil))
+                        (apply #'expand-file-name args))
+                    (error "handler-called"))))
+       (handler-regexp (concat "\\`" (regexp-quote exe) "\\'")))
+  (unwind-protect
+      (progn
+        (make-directory d)
+        (write-region "exe" nil exe nil 'silent)
+        (set-file-modes exe #o755)
+        (let ((found nil))
+          (let ((file-name-handler-alist
+                 (cons (cons handler-regexp handler) file-name-handler-alist)))
+            (setq found (locate-file "exe" (list d) nil 1)))
+          (list (and found (file-relative-name found root))
+                (nreverse handler-ops))))
+    (delete-directory root t)))
+"#;
+
+    let expect = expect_test::expect![[r#""OK (\"d/exe\" (expand-file-name))""#]];
+    crate::common::assert_oracle_parity_expect(form, expect);
+}
