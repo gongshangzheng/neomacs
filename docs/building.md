@@ -448,3 +448,44 @@ cargo xtask fresh-build --profile release-fast
 # compilation owned by the fresh-build pipeline.
 cargo xtask fresh-build --profile release-fast --low-memory
 ```
+
+## Build hygiene: one `target/`, and when to trim it
+
+A release-fast build of this workspace is tens of gigabytes. It is worth that
+disk once, next to the checkout, and never twice.
+
+### One build directory
+
+`.cargo/config.toml` pins `[build] target-dir` to the main checkout's `target/`
+on this machine, so the main tree, every `git worktree`, and every agent session
+compile into the same directory and reuse the same cached crates. Do not create
+a second `target/` (no `CARGO_TARGET_DIR=./target2`, no copy of the tree for a
+build). CI and other machines override the path with `CARGO_TARGET_DIR`; if the
+volume holding the shared `target/` is not mounted, the build fails on that
+path, which is the intended outcome.
+
+### `target/debug/incremental`
+
+The incremental cache of the `dev`/`test` profile is the fastest-growing part of
+`target/` and the least valuable: it once reached 12 GB against 5.7 GB of actual
+`debug/deps` artifacts. Delete it when
+
+- `target/debug/incremental` is a large share of `target/` (say several GB), or
+- `du -sh target` matters and the machine is idle.
+
+```bash
+cargo clean --profile dev   # or: rm -rf target/debug/incremental
+```
+
+Deleting it costs only re-compiling the crates you touch next time at the
+incremental granularity; nothing else is lost, no artifacts are rebuilt from
+scratch. Never delete `target/` itself -- one build directory is the point.
+
+### `target/release-fast`
+
+`[profile.release-fast]` has `incremental = false`, so this directory grows only
+by distinct crate versions, not by edit history. Reclaim it with
+`cargo clean --profile release-fast` when you need the space, or when the
+profile settings that produced it changed; the next `cargo xtask fresh-build
+--profile release-fast` rebuilds it. Keep the shipping `target/release/` binary
+and its dump unless you are deliberately rebuilding them.
