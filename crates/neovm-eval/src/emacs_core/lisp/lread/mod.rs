@@ -1301,9 +1301,6 @@ fn candidate_is_directory(candidate: &LispString) -> bool {
 
 fn integer_access_predicate_matches(candidate: &LispString, mask: i64) -> bool {
     let path = neovm_edit::emacs_core::file_name::lisp_file_name_to_path_buf(candidate);
-    if std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -1321,7 +1318,10 @@ fn integer_access_predicate_matches(candidate: &LispString, mask: i64) -> bool {
         if (mask & 4) != 0 {
             mode |= libc::R_OK;
         }
-        unsafe { libc::access(c_path.as_ptr(), mode) == 0 }
+        if unsafe { libc::access(c_path.as_ptr(), mode) } != 0 {
+            return false;
+        }
+        std::fs::metadata(&path).is_ok_and(|meta| !meta.is_dir())
     }
     #[cfg(not(unix))]
     {
