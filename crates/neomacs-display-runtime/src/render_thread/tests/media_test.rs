@@ -107,7 +107,7 @@ fn terminal_face_for_flags_and_font(
         },
     )]);
 
-    let (glyphs, faces) = RenderApp::expanded_terminal_glyphs_for_frame(&frame, &contents);
+    let (glyphs, faces) = RenderApp::expanded_terminal_glyphs_for_frame(&frame, &contents, &HashMap::new());
     let face_id = glyphs
         .iter()
         .find_map(|glyph| match glyph {
