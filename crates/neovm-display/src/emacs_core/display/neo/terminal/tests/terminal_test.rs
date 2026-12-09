@@ -118,7 +118,7 @@ fn public_terminal_builtins_route_typed_requests_through_the_display_host() {
 
     let result = eval
         .eval_str(
-            r#"
+            r##"
 (list
  (mapcar #'fboundp
          '(neomacs-terminal-create
@@ -144,7 +144,7 @@ fn public_terminal_builtins_route_typed_requests_through_the_display_host() {
          (condition-case err
              (neomacs-terminal-get-text 999)
            (error (car err))))))
-"#,
+"##,
         )
         .expect("terminal public workflow should evaluate");
 
