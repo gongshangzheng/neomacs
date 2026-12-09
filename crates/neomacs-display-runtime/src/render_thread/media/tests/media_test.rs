@@ -259,6 +259,7 @@ fn expand_chars(
                 .collect(),
             cols: chars.len(),
             rows: 1,
+            palette: *crate::terminal::colors::DEFAULT_PALETTE,
             cursor: RenderCursor {
                 col: 0,
                 row: 0,
@@ -273,7 +274,7 @@ fn expand_chars(
     RenderApp::expanded_terminal_glyphs_for_frame(&frame, &contents, &symbols)
 }
 
-fn char_faces(glyphs: &[FrameGlyph], faces: &FrameFaceMap) -> Vec<&Face> {
+fn char_faces<'a>(glyphs: &'a [FrameGlyph], faces: &'a FrameFaceMap) -> Vec<&'a Face> {
     glyphs
         .iter()
         .filter_map(|glyph| match glyph {

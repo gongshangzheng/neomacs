@@ -222,6 +222,7 @@ fn terminal_face_interning_keeps_distinct_opacity_faces_distinct() {
         Color::BLACK,
         TerminalPaintTarget::DETACHED_TEXT,
         1.0,
+        None,
         &mut glyphs,
         &mut faces,
     );
@@ -238,6 +239,7 @@ fn terminal_face_interning_keeps_distinct_opacity_faces_distinct() {
         Color::BLACK,
         TerminalPaintTarget::DETACHED_TEXT,
         0.5,
+        None,
         &mut glyphs,
         &mut faces,
     );
@@ -302,6 +304,7 @@ fn terminal_cells_resolve_ansi_slots_through_the_content_palette() {
         Color::BLACK,
         TerminalPaintTarget::DETACHED_TEXT,
         1.0,
+        None,
         &mut glyphs,
         &mut faces,
     );
