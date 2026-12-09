@@ -536,15 +536,16 @@ strip = "none"
 
 # Fast incremental optimized build for everyday development and test runtimes.
 # Its own directory preserves the shipping release binary and matching dump.
-# `incremental = false`: the incremental cache here had grown to 5.8 GB of
-# release-fast artifacts that a clean rebuild would not need, and every
-# iteration kept adding to it. Cargo still reuses cached crates; only the
-# per-crate incremental delta is gone.
+# `incremental = true` is load-bearing for iteration speed: the flag is part of
+# the unit fingerprint, so flipping it invalidates every cached crate in this
+# profile and turns a few-minute rebuild into a full one. Measured on a 10-core
+# machine with other work running: turning it off cost a from-scratch compile of
+# the whole workspace (3 h+, killed at the load gate twice) to save 5.8 GB.
 [profile.release-fast]
 inherits = "release"
 lto = false
 codegen-units = 16
-incremental = false
+incremental = true
 debug = false
 strip = "none"
 
