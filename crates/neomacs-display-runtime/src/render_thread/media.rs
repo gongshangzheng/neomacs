@@ -893,11 +893,11 @@ impl RenderApp {
         ascent: f32,
         font_size: f32,
         default_font: Option<&ResolvedFont>,
-        symbol_family: Option<&str>,
         theme_fg: Color,
         theme_bg: Color,
         paint: TerminalPaintTarget,
         opacity: f32,
+        symbol_family: Option<&str>,
         out: &mut Vec<FrameGlyph>,
         faces: &mut FrameFaceMap,
     ) {

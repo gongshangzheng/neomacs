@@ -32,6 +32,9 @@ neovm_eval::emacs_core::subr::define_subrs! {
     neovm_eval::emacs_core::subr::world_subr!(SubrSpec::fixed2(
         "neomacs-terminal-set-palette",
         |ctx, fixed_arg_0, fixed_arg_1| set_palette(ctx, ::std::vec![fixed_arg_0, fixed_arg_1]),
+        FixedMin2::Two,
+    )),
+    neovm_eval::emacs_core::subr::world_subr!(SubrSpec::fixed2(
         "neomacs-terminal-set-symbol-font",
         |ctx, fixed_arg_0, fixed_arg_1| set_symbol_font(ctx, ::std::vec![fixed_arg_0, fixed_arg_1]),
         FixedMin2::Two,
