@@ -11,33 +11,14 @@ use crate::emacs_core::eval::{Context, VariableView};
 use neovm_value::system_vocab::file_names::file_name_absolute_bytes_p;
 #[cfg(not(unix))]
 use neovm_value::system_vocab::file_names::host_path_to_lisp_file_name_string;
+#[cfg(windows)]
+use neovm_value::system_vocab::file_names::{dostounix_filename_bytes, dostounix_filename_str};
 use neovm_value::value::OrderedRuntimeBindingMap;
 #[cfg(unix)]
 use std::ffi::{CStr, CString};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-
-/// GNU `dostounix_filename` (`src/w32.c:2496-2526`): lower-case a leading
-/// ASCII drive letter `A:`..`Z:` and convert every `\` separator to `/`.
-#[cfg(any(windows, test))]
-fn dostounix_filename_bytes(bytes: &mut [u8]) {
-    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_uppercase() {
-        bytes[0] = bytes[0].to_ascii_lowercase();
-    }
-    for byte in bytes {
-        if *byte == b'\\' {
-            *byte = b'/';
-        }
-    }
-}
-
-#[cfg(any(windows, test))]
-fn dostounix_filename_string(input: &mut String) {
-    // SAFETY: `dostounix_filename_bytes` only rewrites ASCII bytes
-    // (`A..=Z` -> `a..=z`, `\` -> `/`), preserving UTF-8 validity.
-    unsafe { dostounix_filename_bytes(input.as_bytes_mut()) };
-}
 
 /// Expand FILE relative to DEFAULT_DIR (or the current working directory).
 /// Handles `~` expansion and absolute path detection.
@@ -117,7 +98,7 @@ fn expand_file_name_with_home_inner(
         // DRIVE_LETTER(drive) + dostounix_filename.
         #[cfg(windows)]
         if had_backslash || expanded_tilde || cleaned != expanded {
-            dostounix_filename_string(&mut cleaned);
+            cleaned = dostounix_filename_str(&cleaned);
         }
         return cleaned;
     }
@@ -148,7 +129,9 @@ fn expand_file_name_with_home_inner(
         let mut cleaned = clean_path(&base);
         trim_trailing_slashes_except_roots(&mut cleaned);
         #[cfg(windows)]
-        dostounix_filename_string(&mut cleaned);
+        {
+            cleaned = dostounix_filename_str(&cleaned);
+        }
         return cleaned;
     }
 
@@ -158,7 +141,9 @@ fn expand_file_name_with_home_inner(
         cleaned.push('/');
     }
     #[cfg(windows)]
-    dostounix_filename_string(&mut cleaned);
+    {
+        cleaned = dostounix_filename_str(&cleaned);
+    }
     cleaned
 }
 
@@ -435,7 +420,7 @@ pub fn expand_file_name_bytes_with_home(
     // Handle ~ expansion
     #[cfg(windows)]
     let expanded_tilde = name == b"~" || name.starts_with(b"~/");
-    let mut expanded: Vec<u8> = if name.starts_with(b"~/") {
+    let expanded: Vec<u8> = if name.starts_with(b"~/") {
         let mut out = Vec::new();
         if let Some(home) = home_override {
             out.extend_from_slice(home);
@@ -463,11 +448,15 @@ pub fn expand_file_name_bytes_with_home(
     };
 
     #[cfg(windows)]
-    for byte in &mut expanded {
-        if *byte == b'\\' {
-            *byte = b'/';
+    let expanded = {
+        let mut expanded = expanded;
+        for byte in &mut expanded {
+            if *byte == b'\\' {
+                *byte = b'/';
+            }
         }
-    }
+        expanded
+    };
 
     let preserve_trailing_slash = expanded.last() == Some(&b'/');
 

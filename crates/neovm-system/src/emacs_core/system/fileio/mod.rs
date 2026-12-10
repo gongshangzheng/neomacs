@@ -1210,20 +1210,8 @@ fn lisp_file_name_directory(
     None
 }
 
-/// GNU `dostounix_filename` -> `normalize_filename(fp, '/')`
-/// (`src/w32.c:2496-2526`): lower-case a leading ASCII drive letter `A:`..`Z:`
-/// and convert every `\` directory separator to `/`.
-#[cfg(any(windows, test))]
-fn dostounix_filename_bytes(bytes: &mut [u8]) {
-    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_uppercase() {
-        bytes[0] = bytes[0].to_ascii_lowercase();
-    }
-    for byte in bytes {
-        if *byte == b'\\' {
-            *byte = b'/';
-        }
-    }
-}
+#[cfg(windows)]
+use neovm_value::system_vocab::file_names::dostounix_filename_bytes;
 
 #[cfg(windows)]
 fn lisp_file_name_normalize_directory_separators(
@@ -1316,9 +1304,14 @@ fn lisp_directory_file_name(
             srclen -= 1;
         }
     }
-    let mut out = bytes[..srclen].to_vec();
     #[cfg(windows)]
-    dostounix_filename_bytes(&mut out);
+    let out = {
+        let mut out = bytes[..srclen].to_vec();
+        dostounix_filename_bytes(&mut out);
+        out
+    };
+    #[cfg(not(windows))]
+    let out = bytes[..srclen].to_vec();
     file_name_lisp_from_bytes(out, filename.is_multibyte())
 }
 

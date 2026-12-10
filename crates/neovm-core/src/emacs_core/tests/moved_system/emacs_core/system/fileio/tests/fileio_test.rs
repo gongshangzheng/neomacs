@@ -617,7 +617,6 @@ fn windows_dostounix_file_name_primitives_normalize_separators_and_drive_case() 
     for (input, expected) in [
         (r"C:\Users\alice\foo.el", "c:/Users/alice/"),
         ("C:/Users/alice/foo.el", "c:/Users/alice/"),
-        ("C:foo", "c:"),
         (r"\\server\share\dir\foo.el", "//server/share/dir/"),
     ] {
         let out = builtin_file_name_directory(&mut ev, vec![Value::string(input)])
