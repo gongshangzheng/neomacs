@@ -127,6 +127,10 @@ fn selection_reply_to_lisp(value: SelectionValueReply) -> Value {
             encoding: match encoding {
                 ForeignSelectionEncodingReply::Utf8 => ForeignSelectionEncoding::Utf8,
                 ForeignSelectionEncodingReply::String => ForeignSelectionEncoding::String,
+                ForeignSelectionEncodingReply::WindowsUtf16Le => {
+                    ForeignSelectionEncoding::WindowsUtf16Le
+                }
+                ForeignSelectionEncodingReply::WindowsAnsi => ForeignSelectionEncoding::WindowsAnsi,
             },
         },
     };

@@ -7519,6 +7519,85 @@ fn neo_selection_backend_decodes_foreign_string_preserves_own_object_and_rejects
 }
 
 #[test]
+fn neo_w32_selection_decodes_utf16le_and_ansi_with_dos_eol_and_coding_overrides() {
+    let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
+        .expect("cached bootstrap evaluator");
+
+    let rendered = eval
+        .eval_str(
+            r#"
+        (progn
+          (require 'cl-lib)
+          (load "term/neo-win.el" nil t)
+          (let* ((window-system 'neo)
+                 (host-clip nil)
+                 (mk-u16 (lambda (s)
+                           (propertize (encode-coding-string s 'utf-16le-unix)
+                                       'foreign-selection 'w32-utf-16le)))
+                 (mk-ansi (lambda (s)
+                            (propertize (string-as-unibyte s)
+                                        'foreign-selection 'w32-text))))
+            (cl-letf (((symbol-function 'neomacs-clipboard-set)
+                       (lambda (value) (setq host-clip value)))
+                      ((symbol-function 'neomacs-clipboard-get)
+                       (lambda () host-clip)))
+              (let ((selection-coding-system 'utf-16le-dos)
+                    (next-selection-coding-system nil))
+                ;; 1. CF_UNICODETEXT CRLF + Unicode
+                (setq host-clip (funcall mk-u16 "line1\r\nline2\r\ncaf\u00e9\r\n\u4e16\u754c"))
+                (let* ((u16-str (gui-get-selection 'CLIPBOARD 'STRING))
+                       (u16-cs last-coding-system-used)
+                       (u16-utf8 (gui-get-selection 'CLIPBOARD 'UTF8_STRING))
+                       ;; 2. CF_UNICODETEXT lone CR and mixed CR/CRLF
+                       (_ (setq host-clip (funcall mk-u16 "lone\rcr")))
+                       (u16-lone-cr (gui-get-selection 'CLIPBOARD 'STRING))
+                       (_ (setq host-clip (funcall mk-u16 "a\r\nb\rc\nd")))
+                       (u16-mixed (gui-get-selection 'CLIPBOARD 'STRING))
+                       ;; 3. next-selection-coding-system 'utf-16le-unix -> forced -dos & cleared
+                       (_ (setq next-selection-coding-system 'utf-16le-unix))
+                       (override-next (gui-get-selection 'CLIPBOARD 'STRING))
+                       (next-cleared (null next-selection-coding-system))
+                       ;; 4. selection-coding-system 'utf-8-unix -> forced utf-8-dos
+                       (override-u8 (let ((selection-coding-system 'utf-8-unix))
+                                      (list (gui-get-selection 'CLIPBOARD 'STRING)
+                                            last-coding-system-used)))
+                       ;; 5. inhibit-eol-conversion t keeps CRLF
+                       (inhibited (let ((inhibit-eol-conversion t))
+                                    (gui-get-selection 'CLIPBOARD 'STRING)))
+                       ;; 6. no-conversion has no DOS variant -> error
+                       (err-noconv (condition-case err
+                                       (let ((next-selection-coding-system 'no-conversion))
+                                         (gui-get-selection 'CLIPBOARD 'STRING)
+                                         'no-error)
+                                     (error (car err))))
+                       ;; 7. CF_TEXT pure ASCII: CRLF->LF, lone CR preserved, last-coding-system-used=raw-text
+                       (_ (setq host-clip (funcall mk-ansi "ascii\r\nline2\rlone\r\n")))
+                       (ansi-str (gui-get-selection 'CLIPBOARD 'STRING))
+                       (ansi-cs last-coding-system-used))
+                  (list
+                   (equal u16-str "line1\nline2\ncaf\u00e9\n\u4e16\u754c")
+                   (eq u16-cs 'utf-16le-dos)
+                   (get-text-property 0 'foreign-selection u16-str)
+                   (equal u16-utf8 "line1\nline2\ncaf\u00e9\n\u4e16\u754c")
+                   (equal u16-lone-cr "lone\rcr")
+                   (equal u16-mixed "a\nb\rc\nd")
+                   (equal override-next "a\nb\rc\nd")
+                   next-cleared
+                   (equal (car override-u8) "a\nb\rc\nd")
+                   (eq (cadr override-u8) 'utf-8-dos)
+                   (equal inhibited "a\r\nb\rc\nd")
+                   (eq err-noconv 'error)
+                   (equal ansi-str "ascii\nline2\rlone\n")
+                   (eq ansi-cs 'raw-text)))))))
+        "#,
+        )
+        .map(|value| print_value_with_eval(&eval, &value))
+        .unwrap_or_else(|err| format!("{err:?}"));
+
+    assert_eq!(rendered, "(t t nil t t t t t t t t t t t)");
+}
+
+#[test]
 fn neo_selection_backend_uses_backend_owned_primary_ownership_state() {
     let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
         .expect("cached bootstrap evaluator");

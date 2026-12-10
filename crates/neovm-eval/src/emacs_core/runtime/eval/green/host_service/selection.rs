@@ -57,6 +57,10 @@ fn value_reply(value: SelectionValue) -> SelectionValueReply {
             encoding: match encoding {
                 ForeignSelectionEncoding::Utf8 => ForeignSelectionEncodingReply::Utf8,
                 ForeignSelectionEncoding::String => ForeignSelectionEncodingReply::String,
+                ForeignSelectionEncoding::WindowsUtf16Le => {
+                    ForeignSelectionEncodingReply::WindowsUtf16Le
+                }
+                ForeignSelectionEncoding::WindowsAnsi => ForeignSelectionEncodingReply::WindowsAnsi,
             },
         },
     }

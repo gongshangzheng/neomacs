@@ -325,6 +325,8 @@ pub(super) fn selection_value_to_lisp(value: SelectionValue) -> Value {
                 let tag = match encoding {
                     ForeignSelectionEncoding::Utf8 => "UTF8_STRING",
                     ForeignSelectionEncoding::String => "STRING",
+                    ForeignSelectionEncoding::WindowsUtf16Le => "w32-utf-16le",
+                    ForeignSelectionEncoding::WindowsAnsi => "w32-text",
                 };
                 let mut properties = TextPropertyTable::new();
                 properties.put_property_in_char_range(

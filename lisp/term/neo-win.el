@@ -439,6 +439,75 @@ Also suppresses the Emacs-side blink timer since the render thread handles it."
     (yank)))
 
 ;; Selection protocol (CLIPBOARD + PRIMARY)
+
+;; GNU `globals_of_w32select' (src/w32select.c:1362-1363) defaults
+;; `selection-coding-system' to `utf-16le-dos' on Windows NT.
+(when (and (eq system-type 'windows-nt) (null selection-coding-system))
+  (setq selection-coding-system 'utf-16le-dos))
+
+(defun neo--w32-validate-dos-coding-system (coding-system)
+  "Return the DOS-EOL variant of CODING-SYSTEM, or nil if invalid.
+Mirrors GNU `validate_coding_system' (src/w32select.c:630-656)."
+  (when (and (symbolp coding-system) (coding-system-p coding-system))
+    (let ((eol-type (coding-system-eol-type coding-system)))
+      (cond
+       ((eql eol-type 1) coding-system)
+       ((vectorp eol-type) (aref eol-type 1))
+       (t
+        (let ((base-eol (coding-system-eol-type
+                         (coding-system-base coding-system))))
+          (when (vectorp base-eol)
+            (aref base-eol 1))))))))
+
+(defun neo--w32-coding-is-utf16-p (coding-system)
+  "Return non-nil if CODING-SYSTEM selects `CF_UNICODETEXT' in GNU w32select.c.
+Matches `setup_config' (src/w32select.c:526-532): `(.*-)?utf-16.*'."
+  (let ((name (symbol-name coding-system)))
+    (string-match-p "\\`\\(.*-\\)?utf-16" name)))
+
+(defun neo--w32-decode-foreign-selection (raw tag)
+  "Decode foreign Windows clipboard RAW bytes tagged with TAG.
+Mirrors GNU `Fw32_get_clipboard_data' (src/w32select.c:965-1180):
+- Validates `(or next-selection-coding-system selection-coding-system \\='utf-16le-dos)'
+  and forces its DOS-EOL variant (`validate_coding_system').
+- For `w32-utf-16le' (`CF_UNICODETEXT'), decodes with DOS EOL conversion so
+  CRLF becomes LF while lone CR is preserved.
+- For `w32-text' (`CF_TEXT'), pure ASCII strips CR only before LF (preserving
+  lone CR) and sets `last-coding-system-used' to `raw-text'; non-ASCII bytes
+  decode through the validated DOS coding system."
+  (let* ((requested (or next-selection-coding-system
+                        selection-coding-system
+                        'utf-16le-dos))
+         (dos-coding (neo--w32-validate-dos-coding-system requested)))
+    (unless dos-coding
+      (error "Coding system is invalid or doesn't have an eol variant for dos line ends: %s"
+             requested))
+    (cond
+     ((eq tag 'w32-utf-16le)
+      (setq next-selection-coding-system nil)
+      (if (neo--w32-coding-is-utf16-p dos-coding)
+          (decode-coding-string raw dos-coding)
+        (let* ((text (let ((inhibit-eol-conversion t))
+                       (decode-coding-string raw 'utf-16le-unix)))
+               (unix-cs (coding-system-change-eol-conversion dos-coding 'unix))
+               (encoded (encode-coding-string text unix-cs)))
+          (decode-coding-string encoded dos-coding))))
+     ((eq tag 'w32-text)
+      (if (string-match-p "[\200-\377]" raw)
+          (let ((effective (if (neo--w32-coding-is-utf16-p dos-coding)
+                               (or (neo--w32-validate-dos-coding-system
+                                    locale-coding-system)
+                                   'raw-text-dos)
+                             dos-coding)))
+            (setq next-selection-coding-system nil)
+            (decode-coding-string raw effective))
+        (setq last-coding-system-used 'raw-text)
+        (substring-no-properties
+         (replace-regexp-in-string "\r\n" "\n" raw t t))))
+     (t
+      (setq next-selection-coding-system nil)
+      (decode-coding-string raw dos-coding)))))
+
 (defvar neo--local-selection-alist nil
   "Alist mapping selection symbols (`CLIPBOARD', `PRIMARY') to `(PLAIN . VALUE)'.
 Retains the Lisp string stored by `gui-backend-set-selection' so own-selection
@@ -527,6 +596,13 @@ bytes tagged with `foreign-selection':
         (setq neo--local-selection-alist
               (assq-delete-all selection-symbol neo--local-selection-alist))
         nil)
+       ((and (stringp raw)
+             (memq (get-text-property 0 'foreign-selection raw)
+                   '(w32-utf-16le w32-text)))
+        (setq neo--local-selection-alist
+              (assq-delete-all selection-symbol neo--local-selection-alist))
+        (neo--w32-decode-foreign-selection
+         raw (get-text-property 0 'foreign-selection raw)))
        ((and (stringp raw)
              (get-text-property 0 'foreign-selection raw))
         (setq neo--local-selection-alist

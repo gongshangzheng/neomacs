@@ -12,6 +12,7 @@ use arboard::{ClearExtLinux, GetExtLinux, LinuxClipboardKind, SetExtLinux};
 use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 
 mod text_policy;
+mod windows_clipboard;
 
 #[cfg(target_os = "linux")]
 mod wayland_clipboard;
@@ -66,6 +67,11 @@ impl ClipboardService {
                     };
                     return Self::start(WaylandClipboard::new(clipboard, display));
                 }
+            }
+            target_os = "windows" => {
+                let _ = display;
+                tracing::info!("Clipboard service using the native Win32 clipboard backend");
+                return Self::start(windows_clipboard::WindowsClipboard::new());
             }
             _ => {
                 let _ = display;

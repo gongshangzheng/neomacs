@@ -216,6 +216,8 @@ pub enum SelectionHostReply {
 pub enum ForeignSelectionEncodingReply {
     Utf8,
     String,
+    WindowsUtf16Le,
+    WindowsAnsi,
 }
 
 /// One selection value returned across the host-effect boundary.

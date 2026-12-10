@@ -34,6 +34,10 @@ pub enum ForeignSelectionEncoding {
     Utf8,
     /// Untyped/legacy text (`STRING` / bare `text/plain`, matching `pgtkselect.c:1283-1288`).
     String,
+    /// Windows `CF_UNICODETEXT` raw UTF-16LE bytes (`src/w32select.c:1023-1120`).
+    WindowsUtf16Le,
+    /// Windows `CF_TEXT` raw 8-bit ANSI/ASCII bytes (`src/w32select.c:1029-1168`).
+    WindowsAnsi,
 }
 
 /// One selection value returned by a native clipboard/selection backend.
@@ -77,6 +81,20 @@ impl SelectionValue {
         Self::ForeignBytes {
             bytes: bytes.into(),
             encoding: ForeignSelectionEncoding::String,
+        }
+    }
+
+    pub fn foreign_windows_utf16le(bytes: impl Into<Vec<u8>>) -> Self {
+        Self::ForeignBytes {
+            bytes: bytes.into(),
+            encoding: ForeignSelectionEncoding::WindowsUtf16Le,
+        }
+    }
+
+    pub fn foreign_windows_ansi(bytes: impl Into<Vec<u8>>) -> Self {
+        Self::ForeignBytes {
+            bytes: bytes.into(),
+            encoding: ForeignSelectionEncoding::WindowsAnsi,
         }
     }
 }
