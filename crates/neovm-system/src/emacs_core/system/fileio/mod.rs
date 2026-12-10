@@ -4052,7 +4052,35 @@ pub(crate) fn builtin_make_symbolic_link(eval: &mut Context, args: Vec<Value>) -
         Ok(Value::NIL)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if fs::symlink_metadata(&link_path).is_ok() {
+            if !ok_if_exists {
+                return Err(signal_existing_path_value(
+                    &link_path,
+                    Value::heap_string(linkname.clone()),
+                ));
+            }
+            unlink_file_path(&link_path).map_err(|err| {
+                signal_file_action_error_value(
+                    err,
+                    "Removing old name",
+                    Value::heap_string(linkname.clone()),
+                )
+            })?;
+        }
+        let target_str = neovm_value::emacs_char::to_utf8_lossy(target.as_bytes());
+        crate::emacs_core::w32::filesystem::symlink(&target_str, &link_path).map_err(|errno| {
+            get_file_errno_data_from_errno(
+                crate::emacs_core::errno::Errno::new(errno),
+                "Making symbolic link",
+                vec![Value::heap_string(target), Value::heap_string(linkname)],
+            )
+        })?;
+        Ok(Value::NIL)
+    }
+
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (target, linkname, ok_if_exists);
         Err(signal(
