@@ -236,6 +236,16 @@ theme-fitted built-in palette, and finally the raw built-in palette."
       (neomacs-terminal-set-palette terminal-id (neo-term--palette))
     (error
      (message "neo-term: could not set palette: %s" (error-message-string err)))))
+
+(defvar neo-term--symbol-font-cache :neo-term-unset
+  "Cached auto-detected symbol font family; `:neo-term-unset' means not yet computed.
+`font-family-list' costs ~90 ms per call in the GUI (it re-enumerates the
+system fonts), and this detection runs on every terminal creation, so the
+result is computed once per session.  Trade-off: installing a Nerd Font
+mid-session is noticed only after resetting this variable or restarting.
+The user-facing `neo-term-symbol-font' is read fresh on every call and is
+never cached.")
+
 (defun neo-term--symbol-font ()
   "Return the family for symbol cells, or nil.
 Private Use Area code points (where Nerd Font icons live) have no glyph in
@@ -243,8 +253,12 @@ the frame font, and its fallback chain reaches a CJK font that maps the
 same code points to unrelated CJK glyphs.  Naming the icon family keeps
 those cells on the font that actually has the icons."
   (or neo-term-symbol-font
-      (cl-find-if (lambda (family) (string-match-p "Nerd Font\\|NF\\'" family))
-                  (font-family-list))))
+      (if (eq neo-term--symbol-font-cache :neo-term-unset)
+          (setq neo-term--symbol-font-cache
+                (cl-find-if (lambda (family)
+                              (string-match-p "Nerd Font\\|NF\\'" family))
+                            (font-family-list)))
+        neo-term--symbol-font-cache)))
 
 (defun neo-term--create (cols rows mode &optional shell)
   "Create a terminal.  MODE is 0=Window, 1=Inline, 2=Floating.
