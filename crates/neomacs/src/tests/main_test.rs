@@ -7598,6 +7598,41 @@ fn neo_w32_selection_decodes_utf16le_and_ansi_with_dos_eol_and_coding_overrides(
 }
 
 #[test]
+fn w32_nt_batch_gui_get_selection_returns_nil_silently_without_w32select() {
+    let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
+        .expect("cached bootstrap evaluator");
+
+    let rendered = eval
+        .eval_str(
+            r#"
+        (progn
+          (require 'cl-lib)
+          (require 'select)
+          (let ((libpng-version -1)
+                (libjpeg-version -1)
+                (libgif-version -1)
+                (libgnutls-version -1)
+                (tree-sitter--library-abi 14)
+                (dynamic-library-alist nil))
+            (load "term/w32-nt.el" nil t))
+          (let ((window-system nil)
+                (messages nil))
+            (cl-letf (((symbol-function 'message)
+                       (lambda (fmt &rest args)
+                         (push (apply #'format fmt args) messages)
+                         nil)))
+              (list
+               (gui-get-selection 'CLIPBOARD 'STRING)
+               (nreverse messages)))))
+        "#,
+        )
+        .map(|value| print_value_with_eval(&eval, &value))
+        .unwrap_or_else(|err| format!("{err:?}"));
+
+    assert_eq!(rendered, "(nil nil)");
+}
+
+#[test]
 fn neo_selection_backend_uses_backend_owned_primary_ownership_state() {
     let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
         .expect("cached bootstrap evaluator");

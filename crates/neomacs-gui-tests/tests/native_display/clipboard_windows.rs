@@ -260,6 +260,32 @@ fn native_windows_clipboard_normalizes_crlf_and_preserves_lone_cr() {
     let binary = std::env::var_os("NEOMACS_GUI_TEST_BINARY")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("target/release-fast/neomacs.exe"));
+
+    // Batch mode (`window-system' nil) must return nil silently without
+    // emitting `w32-get-clipboard-data:(void-function w32-get-clipboard-data)'.
+    let batch = std::process::Command::new(&binary)
+        .args([
+            "-Q",
+            "--batch",
+            "--eval",
+            "(princ (prin1-to-string (gui-get-selection 'CLIPBOARD 'STRING)))",
+        ])
+        .output()
+        .expect("run neomacs --batch gui-get-selection check");
+    assert!(
+        batch.status.success(),
+        "batch gui-get-selection failed: status={:?} stdout={:?} stderr={:?}",
+        batch.status,
+        String::from_utf8_lossy(&batch.stdout),
+        String::from_utf8_lossy(&batch.stderr),
+    );
+    assert_eq!(String::from_utf8_lossy(&batch.stdout).trim(), "nil");
+    let batch_stderr = String::from_utf8_lossy(&batch.stderr);
+    assert!(
+        !batch_stderr.contains("w32-get-clipboard-data"),
+        "batch gui-get-selection emitted w32-get-clipboard-data error: {batch_stderr:?}"
+    );
+
     let plan = GuiTestPlan::new(
         GuiBackend::Windows,
         &root,

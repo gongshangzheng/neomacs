@@ -134,21 +134,26 @@
                   (&optional selection terminal))
 
 ;; Make copy&pasting in w32's console interact with the system's clipboard!
-(cl-defmethod gui-backend-set-selection (type value
-                                              &context (window-system nil))
-  (w32--set-selection type value))
+;; Guard on `w32-get-clipboard-data' so builds without C w32select.c (e.g.
+;; Neomacs, whose GUI backend dispatches via `window-system' `neo') leave
+;; `window-system' `nil' (batch/TTY) on `select.el''s silent default methods
+;; instead of emitting `w32-get-clipboard-data:(void-function ...)'.
+(when (fboundp 'w32-get-clipboard-data)
+  (cl-defmethod gui-backend-set-selection (type value
+                                                &context (window-system nil))
+    (w32--set-selection type value))
 
-(cl-defmethod gui-backend-get-selection (type data-type
-                                              &context (window-system nil))
-  (w32--get-selection type data-type))
+  (cl-defmethod gui-backend-get-selection (type data-type
+                                                &context (window-system nil))
+    (w32--get-selection type data-type))
 
-(cl-defmethod gui-backend-selection-owner-p (selection
-                                             &context (window-system nil))
-  (w32--selection-owner-p selection))
+  (cl-defmethod gui-backend-selection-owner-p (selection
+                                               &context (window-system nil))
+    (w32--selection-owner-p selection))
 
-(cl-defmethod gui-selection-exists-p (selection
-                                      &context (window-system nil))
-  (w32-selection-exists-p selection))
+  (cl-defmethod gui-selection-exists-p (selection
+                                        &context (window-system nil))
+    (w32-selection-exists-p selection)))
 
 (provide 'term/w32-nt)
 
