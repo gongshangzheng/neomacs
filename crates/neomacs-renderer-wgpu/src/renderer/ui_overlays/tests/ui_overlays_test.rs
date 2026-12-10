@@ -1,4 +1,6 @@
-use super::super::ui_overlays::{placed_chrome_item_bounds, toolbar_icon_quad, toolbar_texture_id};
+use super::super::ui_overlays::{
+    ime_preedit_glyph_xs, placed_chrome_item_bounds, toolbar_icon_quad, toolbar_texture_id,
+};
 use neomacs_display_protocol::ImageRasterExtent;
 use neomacs_display_protocol::frame_chrome::{BandRect, FrameRect};
 use neomacs_display_protocol::types::{ImageId, Rect};
@@ -270,6 +272,23 @@ fn toolbar_icon_quad_matches_the_texture_extent_at_device_pixel_edges() {
             );
         }
     }
+}
+
+/// Each shaped preedit glyph must land at its own x: advancing by the
+/// previous glyph's physical advance (converted to logical px).
+#[test]
+fn ime_preedit_glyph_xs_accumulate_advance() {
+    // scale 1.0: advances are already logical px.
+    assert_eq!(
+        ime_preedit_glyph_xs([10.0, 10.0, 10.0], 100.0, 1.0),
+        vec![102.0, 112.0, 122.0]
+    );
+    // scale 2.0: physical advances halve in logical px.
+    assert_eq!(
+        ime_preedit_glyph_xs([20.0, 20.0, 20.0], 100.0, 2.0),
+        vec![102.0, 112.0, 122.0]
+    );
+    assert_eq!(ime_preedit_glyph_xs([], 100.0, 1.0), Vec::<f32>::new());
 }
 
 /// Overlay chrome text (menu-bar labels, popup items, tooltips) is placed on

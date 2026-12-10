@@ -68,6 +68,25 @@ pub(super) fn toolbar_icon_quad(
     )
 }
 
+/// Logical x origin of each IME preedit glyph: start at `px + 2.0` and
+/// advance by each shaped glyph's physical advance width (`GlyphAtlasHandle
+/// advance_width` is physical; overlay positions are logical, like
+/// `preedit_width`).  One x per glyph, so CJK preedit text lays out instead
+/// of stacking every glyph on the same origin.
+pub(super) fn ime_preedit_glyph_xs(
+    advance_widths: impl IntoIterator<Item = f32>,
+    px: f32,
+    scale_factor: f32,
+) -> Vec<f32> {
+    let mut xs = Vec::new();
+    let mut x = px + 2.0;
+    for advance in advance_widths {
+        xs.push(x);
+        x += advance / scale_factor;
+    }
+    xs
+}
+
 impl WgpuRenderer {
     fn render_overlay_glyphs(
         &mut self,
@@ -927,9 +946,13 @@ impl WgpuRenderer {
         );
         let (shaped_preedit, preedit_width) = match shaped_preedit {
             Some(ComposedGlyphLookup::Ink(handles)) => {
+                // The background must cover the whole shaped run, not just
+                // its first glyph.
                 let width = handles
-                    .first()
-                    .map_or(0.0, |handle| handle.advance_width / self.scale_factor);
+                    .iter()
+                    .map(|handle| handle.advance_width)
+                    .sum::<f32>()
+                    / self.scale_factor;
                 (handles, width)
             }
             Some(ComposedGlyphLookup::Empty { advance_width }) => {
@@ -1007,9 +1030,15 @@ impl WgpuRenderer {
         // insertion baseline supplied by layout, which may be deeper in the row
         // than the default font ascent (for example on a mixed-font line).
         let text_y = text_baseline - glyph_atlas.default_font_ascent();
+        let glyph_xs = ime_preedit_glyph_xs(
+            shaped_preedit.iter().map(|handle| handle.advance_width),
+            px,
+            self.scale_factor,
+        );
         let mut overlay_glyphs: Vec<(GlyphAtlasHandle, f32, f32, [f32; 4])> = shaped_preedit
             .into_iter()
-            .map(|handle| (handle, px + 2.0, text_y, text_color))
+            .zip(glyph_xs)
+            .map(|(handle, x)| (handle, x, text_y, text_color))
             .collect();
         self.render_overlay_glyphs(view, &mut overlay_glyphs, glyph_atlas, &draw);
     }
