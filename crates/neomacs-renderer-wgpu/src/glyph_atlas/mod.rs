@@ -340,6 +340,28 @@ impl ComposedGlyphLookup {
     }
 }
 
+/// Diagnostic IME-preedit logging, gated by the marker file
+/// `/private/tmp/ime-diag-on` and appended to `/private/tmp/ime-preedit-diag.log`.
+/// Used by the Doubao CJK preedit-stacking investigation; no-op when the marker
+/// is absent.  Remove once that investigation closes.
+pub fn ime_diag_enabled() -> bool {
+    std::path::Path::new("/private/tmp/ime-diag-on").exists()
+}
+
+pub fn ime_diag_log(line: &str) {
+    if !ime_diag_enabled() {
+        return;
+    }
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/private/tmp/ime-preedit-diag.log")
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 impl<T> Rasterized<T> {
     fn map<U>(self, map: impl FnOnce(T) -> U) -> Rasterized<U> {
         match self {
@@ -978,6 +1000,30 @@ impl WgpuGlyphAtlas {
         y_bin: SubpixelBin,
         enable_subpixel: bool,
     ) -> Rasterization<RasterizeResult> {
+        self.rasterize_text_inner(text, face, x_bin, y_bin, enable_subpixel, true)
+    }
+
+    /// [`Self::rasterize_text`] that may first evict a font whose shaping
+    /// metrics are degenerate.
+    ///
+    /// `GB18030 Bitmap` (`NISC18030.ttf`) carries only bitmap strikes and no
+    /// `head` table, so `ttf_parser` reports `units_per_em` 0.  cosmic-text
+    /// divides the shaped advance by that value (src/shape.rs:131,212), which
+    /// turns every advance from that font into `inf`; the pen then saturates
+    /// in `Glyph::physical` to `i32::MIN` and the whole run composites onto
+    /// one origin (the Doubao CJK preedit stacking).  cosmic's generic
+    /// `Family::Monospace` fallback reaches that face before it reaches a
+    /// usable CJK font, so the degenerate face is evicted from this atlas's
+    /// font database and the cluster is shaped once more.
+    fn rasterize_text_inner(
+        &mut self,
+        text: &str,
+        face: Option<&Face>,
+        x_bin: SubpixelBin,
+        y_bin: SubpixelBin,
+        enable_subpixel: bool,
+        prune_degenerate_fonts: bool,
+    ) -> Rasterization<RasterizeResult> {
         // A native configuration may deliberately reject every font. Cosmic's
         // shaper requires a default face and otherwise panics instead of
         // reporting an unavailable raster.
@@ -1034,8 +1080,11 @@ impl WgpuGlyphAtlas {
         let mut successful_glyphs = 0usize;
         let mut first_failure = None;
         let mut total_advance = 0.0;
+        // Pen for glyphs whose shaped pen is unusable; see `advance_px` below.
+        let mut fallback_pen = 0.0_f32;
+        let mut degenerate_fonts: Vec<fontdb::ID> = Vec::new();
 
-        for run in buffer.layout_runs() {
+        for (run_idx, run) in buffer.layout_runs().enumerate() {
             for glyph in run.glyphs.iter() {
                 let advance_w = glyph.w * self.scale_factor;
                 let physical_glyph = glyph.physical((0.0, 0.0), self.scale_factor);
@@ -1089,8 +1138,13 @@ impl WgpuGlyphAtlas {
                     }
                 }
 
+                if !advance_w.is_finite() {
+                    // Degenerate shaping metrics instead of a real advance; see
+                    // `rasterize_text_inner`'s doc comment.
+                    degenerate_fonts.push(cache_key.font_id);
+                }
+
                 {
-                    total_advance += advance_w;
                     let (image, has_ink) = match self
                         .glyph_image(cache_key, face, font_size, enable_subpixel, None)
                         .and_then(|image| {
@@ -1111,14 +1165,68 @@ impl WgpuGlyphAtlas {
                         continue;
                     }
 
+                    // A font without a `head` table reports `units_per_em` 0,
+                    // which makes cosmic's advance `inf` and its pen position
+                    // saturate to `i32::MIN`. Fall back to the rasterized
+                    // glyph's own extent and keep an accumulating pen so the
+                    // run still lays out instead of collapsing onto one
+                    // origin.
+                    let advance_px = if advance_w.is_finite() && advance_w > 0.0 {
+                        advance_w
+                    } else {
+                        (image.left as f32 + width as f32)
+                            .max(self.default_char_width() * self.scale_factor)
+                    };
+                    let pen_is_usable =
+                        physical_glyph.x != i32::MIN && glyph.x.is_finite();
+                    let pen_x = if pen_is_usable {
+                        physical_glyph.x as f32
+                    } else {
+                        fallback_pen
+                    };
+                    fallback_pen += advance_px;
+                    total_advance += advance_px;
+
                     // Position the bitmap at the glyph's PEN position within the
                     // run (physical_glyph.x) plus its bitmap left-bearing. Using
                     // only the bearing stacks every glyph of a multi-glyph
                     // composite at the origin, collapsing a shaped Arabic/Indic
                     // run (or base + combining marks) into ~one glyph width.
                     // Single glyphs have pen x == 0, so they are unaffected.
-                    let bearing_x = physical_glyph.x as f32 + image.left as f32;
+                    let bearing_x = pen_x + image.left as f32;
                     let bearing_y = image.top as f32;
+
+                    // DIAG (doubao CJK preedit stacking): per-run pen x report.  Gated by the
+                    // `/private/tmp/ime-diag-on` marker; see `ime_diag_log`.
+                    if ime_diag_enabled() {
+                        // A font whose `units_per_em` is 0 makes cosmic divide the shaped
+                        // advance by zero, which is how an `inf` advance reaches this path.
+                        // Read it from the cosmic Font itself: that is the value shaping divides by.
+                        let family_name = self
+                            .font_system
+                            .db()
+                            .face(cache_key.font_id)
+                            .and_then(|info| info.families.first().map(|(name, _lang)| name.clone()))
+                            .unwrap_or_else(|| "<missing>".to_string());
+                        let font_upem = self
+                            .font_system
+                            .get_font(cache_key.font_id, cache_key.font_weight)
+                            .map(|font| font.metrics().units_per_em)
+                            .unwrap_or(0);
+                        let font_family = family_name;
+                        ime_diag_log(&format!(
+                            "rasterize_text text={text:?} run={run_idx} glyph=[{}..{}] glyph.x={:.2} glyph.w={:.2} physical.x={} image.left={} bearing_x={:.2} width={} font={:?} family={font_family:?} upem={font_upem} advance_w={advance_w}",
+                            glyph.start,
+                            glyph.end,
+                            glyph.x,
+                            glyph.w,
+                            physical_glyph.x,
+                            image.left,
+                            bearing_x,
+                            width,
+                            cache_key.font_id
+                        ));
+                    }
 
                     let font_family_str = face.map(|f| f.font_family.as_ref()).unwrap_or("(none)");
                     tracing::debug!(
@@ -1145,6 +1253,45 @@ impl WgpuGlyphAtlas {
                         blend: image.blend,
                     });
                 }
+            }
+        }
+
+        if prune_degenerate_fonts && !degenerate_fonts.is_empty() {
+            degenerate_fonts.sort_unstable();
+            degenerate_fonts.dedup();
+            // Only a face that really reports `units_per_em` 0 is evicted: a
+            // non-finite advance on its own is not proof, and any other
+            // oddity keeps its fallback placement (an accumulating pen with a
+            // finite advance) instead of losing the face.
+            degenerate_fonts.retain(|font_id| {
+                self.font_system
+                    .get_font(*font_id, fontdb::Weight::NORMAL)
+                    .is_some_and(|font| font.metrics().units_per_em == 0)
+            });
+            for font_id in &degenerate_fonts {
+                // This is this atlas's own font database (the layout engine
+                // shapes through `FontMetricsService`'s separate FontSystem),
+                // so the eviction is renderer-scoped, not process-wide.
+                tracing::warn!(
+                    text,
+                    ?font_id,
+                    "evicting a font whose shaping metrics are degenerate (units_per_em 0)"
+                );
+                self.font_system.db_mut().remove_face(*font_id);
+            }
+            if !degenerate_fonts.is_empty() {
+                // A previously cached composite of this text was built from the
+                // degenerate faces' `inf` advances, so it must not be reused.
+                self.atlas_composed_cache.clear();
+                self.non_drawing_composed_cache.clear();
+                return self.rasterize_text_inner(
+                    text,
+                    face,
+                    x_bin,
+                    y_bin,
+                    enable_subpixel,
+                    false,
+                );
             }
         }
 
@@ -2353,6 +2500,16 @@ impl WgpuGlyphAtlas {
         }
     }
 
+    /// Whether this atlas's font database offers a face whose family matches
+    /// `family` (case-insensitively, as fontdb reports platform spellings).
+    fn family_available(&self, family: &str) -> bool {
+        self.font_system.db().faces().any(|face| {
+            face.families
+                .iter()
+                .any(|(name, _language)| name.eq_ignore_ascii_case(family))
+        })
+    }
+
     fn face_to_attrs_for_text(&mut self, text: &str, face: Option<&Face>) -> Attrs<'static> {
         let mut attrs = Attrs::new();
 
@@ -2498,10 +2655,18 @@ impl WgpuGlyphAtlas {
                 attrs = attrs.style(style);
             }
         } else {
-            // An unstyled renderer-only path has no semantic request to
-            // resolve. Use cosmic's deterministic generic without consulting
-            // any platform catalog.
-            attrs = attrs.family(Family::Monospace);
+            // A renderer-only path has no semantic face to resolve. Ask for a
+            // platform CJK family first when the text needs one: cosmic's
+            // generic monospace chain reaches `GB18030 Bitmap` (bitmap strikes
+            // only, no `head` table, `units_per_em` 0) ahead of any usable CJK
+            // face, which turns every shaped advance into `inf`.
+            match cjk_fallback_family(text, |family| self.family_available(family)) {
+                Some(family) => {
+                    let interned = self.intern_family(family);
+                    attrs = attrs.family(Family::Name(interned));
+                }
+                None => attrs = attrs.family(Family::Monospace),
+            }
         }
 
         attrs
@@ -3896,6 +4061,53 @@ fn effective_font_size(face_size: Option<f32>, default_font_size: f32) -> f32 {
         Some(size) if size.is_finite() && size > 0.0 => size,
         _ => default_font_size,
     }
+}
+
+/// Families tried, in order, when a renderer-only shaping request has no
+/// resolved face and the text contains Han characters or CJK punctuation.
+///
+/// Simplified Chinese UI faces come first: `PingFang SC` is the system CJK UI
+/// font, `PingFang TC` and `Hiragino Sans GB` cover the same ideographs, and
+/// `Songti SC` is the system Song face. `BIZ UDGothic` and `Noto Sans CJK` are
+/// deliberately absent: they do carry the glyphs, but their ideograph forms are
+/// Japanese, which reads wrong in Chinese text.
+const CJK_FALLBACK_FAMILIES: &[&str] = &[
+    "PingFang SC",
+    "PingFang TC",
+    "Hiragino Sans GB",
+    "Songti SC",
+];
+
+/// The first family in [`CJK_FALLBACK_FAMILIES`] the caller reports as
+/// available, when `text` needs one.
+pub(crate) fn cjk_fallback_family(
+    text: &str,
+    available: impl Fn(&str) -> bool,
+) -> Option<&'static str> {
+    if !text.chars().any(needs_cjk_face) {
+        return None;
+    }
+    CJK_FALLBACK_FAMILIES
+        .iter()
+        .copied()
+        .find(|family| available(family))
+}
+
+/// Han ideographs and the CJK punctuation a composition carries (the preedit
+/// of a Chinese IME mixes `，` U+FF0C and `。` U+3002 with the ideographs).
+fn needs_cjk_face(ch: char) -> bool {
+    matches!(
+        u32::from(ch),
+        0x3000..=0x303F     // CJK Symbols and Punctuation
+        | 0x3400..=0x4DBF   // CJK Unified Ideographs Extension A
+        | 0x4E00..=0x9FFF   // CJK Unified Ideographs
+        | 0xF900..=0xFAFF   // CJK Compatibility Ideographs
+        | 0xFF00..=0xFFEF   // Halfwidth and Fullwidth Forms
+        | 0x20000..=0x2A6DF // CJK Unified Ideographs Extension B
+        | 0x2A700..=0x2EBEF // Extensions C..F
+        | 0x2F800..=0x2FA1F // CJK Compatibility Ideographs Supplement
+        | 0x30000..=0x323AF // CJK Unified Ideographs Extensions G & H
+    )
 }
 
 #[cfg(test)]

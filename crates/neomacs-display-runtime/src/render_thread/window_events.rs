@@ -744,6 +744,12 @@ impl RenderApp {
                 }
                 winit::event::Ime::Preedit(text, cursor_range) => {
                     tracing::debug!("IME Preedit: '{}' cursor: {:?}", text, cursor_range);
+                    // DIAG (doubao CJK preedit stacking): marker-gated file log, see
+                    // `neomacs_renderer_wgpu::glyph_atlas::ime_diag_log`.
+                    neomacs_renderer_wgpu::glyph_atlas::ime_diag_log(&format!(
+                        "Ime::Preedit text={text:?} chars={} cursor_range={cursor_range:?}",
+                        text.chars().count()
+                    ));
                     if let Some(window_state) = self.frame_windows.get_by_winit_mut(window_id) {
                         window_state
                             .render

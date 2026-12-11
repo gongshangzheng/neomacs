@@ -14,6 +14,8 @@ use std::sync::Arc;
 use neomacs_display_protocol::face::BoxVerticalEdges;
 #[path = "offscreen_frame/fade_edges_test.rs"]
 mod fade_edges_test;
+#[path = "offscreen_frame/ime_cjk_preedit_diag_test.rs"]
+mod ime_cjk_preedit_diag_test;
 #[path = "offscreen_frame/menu_test.rs"]
 mod menu_test;
 #[path = "offscreen_frame/opacity_test.rs"]
@@ -956,6 +958,7 @@ fn ime_preedit_cjk_background_covers_the_shaped_run() {
     h.renderer.render_ime_preedit(
         &h.view,
         preedit,
+        None,
         cursor_x,
         cursor_y,
         24.0,
@@ -1029,6 +1032,7 @@ fn ime_preedit_follows_the_published_baseline() {
             h.renderer.render_ime_preedit(
                 &h.view,
                 "nihao",
+                None,
                 8.0,
                 8.0,
                 40.0,

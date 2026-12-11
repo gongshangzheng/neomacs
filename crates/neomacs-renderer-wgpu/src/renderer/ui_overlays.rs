@@ -2,7 +2,7 @@
 
 use super::super::glyph_atlas::{
     AnyAtlasEntry, ComposedGlyphLookup, GlyphAtlasHandle, GlyphKey, GlyphMaterialKind,
-    SubpixelRequest, WgpuGlyphAtlas, glyph_font_identity,
+    SubpixelRequest, WgpuGlyphAtlas, glyph_font_identity, ime_diag_enabled, ime_diag_log,
 };
 use super::super::vertex::{GlyphVertex, RectVertex, RoundedRectVertex, Uniforms};
 use super::TitleFadeEntry;
@@ -80,9 +80,20 @@ pub(super) fn ime_preedit_glyph_xs(
 ) -> Vec<f32> {
     let mut xs = Vec::new();
     let mut x = px + 2.0;
+    let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
     for advance in advance_widths {
         xs.push(x);
-        x += advance / scale_factor;
+        // A degenerate font (no `head` table, `units_per_em` 0) makes the
+        // shaping advance `inf`; a non-finite step must never move the pen,
+        // or every later x becomes `inf` too.
+        let step = advance / scale_factor;
+        if step.is_finite() && step > 0.0 {
+            x += step;
+        }
     }
     xs
 }
@@ -902,6 +913,7 @@ impl WgpuRenderer {
         &mut self,
         view: &wgpu::TextureView,
         preedit_text: &str,
+        face: Option<&neomacs_display_protocol::face::Face>,
         cursor_x: f32,
         cursor_y: f32,
         cursor_height: f32,
@@ -933,13 +945,17 @@ impl WgpuRenderer {
         // a whole, just like ordinary frame text: advancing once per Rust
         // `char` is incorrect for fallback CJK fonts, combining marks,
         // ligatures, emoji sequences, and bidirectional scripts.
+        // Shape against the frame's own cursor face when the caller has one.
+        // A `None` face here means "the generic monospace family", which is a
+        // fallback chain that reaches degenerate faces (see
+        // `WgpuGlyphAtlas::rasterize_text_inner`).
         let shaped_preedit = glyph_atlas.get_or_create_composed_atlas_lookup(
             &self.device,
             &self.queue,
             preedit_text,
-            FaceId::new(0),
-            font_size_bits,
-            None,
+            face.map_or(FaceId::new(0), |face| face.id),
+            face.map_or(font_size_bits, |face| face.font_size.to_bits()),
+            face,
             SubpixelBin::Zero,
             SubpixelBin::Zero,
             SubpixelRequest::Disabled,
@@ -947,17 +963,25 @@ impl WgpuRenderer {
         let (shaped_preedit, preedit_width) = match shaped_preedit {
             Some(ComposedGlyphLookup::Ink(handles)) => {
                 // The background must cover the whole shaped run, not just
-                // its first glyph.
-                let width = handles
+                // its first glyph. A non-finite advance (a font whose
+                // `units_per_em` is 0) must never reach the box geometry: it
+                // would draw an infinite bar.
+                let shaped_width = handles
                     .iter()
                     .map(|handle| handle.advance_width)
+                    .filter(|advance| advance.is_finite() && *advance > 0.0)
                     .sum::<f32>()
                     / self.scale_factor;
-                (handles, width)
+                (handles, shaped_width)
             }
-            Some(ComposedGlyphLookup::Empty { advance_width }) => {
-                (Vec::new(), advance_width / self.scale_factor)
-            }
+            Some(ComposedGlyphLookup::Empty { advance_width }) => (
+                Vec::new(),
+                if advance_width.is_finite() && advance_width > 0.0 {
+                    advance_width / self.scale_factor
+                } else {
+                    0.0
+                },
+            ),
             None => (
                 Vec::new(),
                 preedit_text.chars().count() as f32 * glyph_atlas.default_char_width(),
@@ -970,6 +994,13 @@ impl WgpuRenderer {
 
         let px = cursor_x;
         let py = cursor_y;
+        // One cell per character is the only sane width when shaping gave us
+        // nothing finite to trust.
+        let preedit_width = if preedit_width.is_finite() && preedit_width > 0.0 {
+            preedit_width
+        } else {
+            preedit_text.chars().count() as f32 * glyph_atlas.default_char_width()
+        };
         let pw = preedit_width + 4.0;
         let ph = cursor_height;
 
@@ -1035,6 +1066,33 @@ impl WgpuRenderer {
             px,
             self.scale_factor,
         );
+        // DIAG (doubao CJK preedit stacking): handle shape + laid-out xs.  Gated by the
+        // `/private/tmp/ime-diag-on` marker; see `ime_diag_log`.
+        if ime_diag_enabled() {
+            let rects: Vec<String> = shaped_preedit
+                .iter()
+                .map(|h| {
+                    let r = h.entry.rect();
+                    let m = h.entry.metrics();
+                    format!(
+                        "{}x{}@bearing({:.1},{:.1})",
+                        r.width(),
+                        r.height(),
+                        m.bearing_x,
+                        m.bearing_y
+                    )
+                })
+                .collect();
+            ime_diag_log(&format!(
+                "render_ime_preedit text={preedit_text:?} handles={} advances={:?} rects={rects:?} glyph_xs={glyph_xs:?} scale_factor={} preedit_width={preedit_width:.2}",
+                shaped_preedit.len(),
+                shaped_preedit
+                    .iter()
+                    .map(|h| h.advance_width.round())
+                    .collect::<Vec<_>>(),
+                self.scale_factor
+            ));
+        }
         let mut overlay_glyphs: Vec<(GlyphAtlasHandle, f32, f32, [f32; 4])> = shaped_preedit
             .into_iter()
             .zip(glyph_xs)

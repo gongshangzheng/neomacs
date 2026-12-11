@@ -31,6 +31,9 @@ const VISUAL_BELL_DURATION_SECS: f32 = 0.15;
 
 struct GuiFrameImeOverlay<'a> {
     text: &'a str,
+    /// Face the preedit is shaped with: the one the cursor sits on, so the
+    /// composition uses the same font resolution as the text it replaces.
+    face: Option<&'a neomacs_display_protocol::face::Face>,
     x: f32,
     y: f32,
     height: f32,
@@ -68,8 +71,8 @@ fn frame_ime_preedit_overlay<'a>(
     preedit: Option<&'a ImePreedit>,
     target: Option<CursorTarget>,
     root_frame_id: u64,
-    root_frame: Option<&FrameGlyphBuffer>,
-    child_frames: &ChildFrameManager,
+    root_frame: Option<&'a FrameGlyphBuffer>,
+    child_frames: &'a ChildFrameManager,
 ) -> Option<GuiFrameImeOverlay<'a>> {
     let preedit = preedit?;
 
@@ -85,8 +88,20 @@ fn frame_ime_preedit_overlay<'a>(
         return None;
     }
 
+    // The preedit replaces text at point, so shape it with that text's face
+    // rather than the renderer's generic monospace fallback.
+    let face = frame
+        .slot_glyph(cursor.slot_id)
+        .and_then(neomacs_display_protocol::frame_glyphs::FrameGlyph::face_id)
+        .unwrap_or(neomacs_display_protocol::types::FaceId::new(0));
+    let face = frame
+        .faces
+        .get(&face)
+        .or_else(|| frame.faces.get(&neomacs_display_protocol::types::FaceId::new(0)));
+
     Some(GuiFrameImeOverlay {
         text: &preedit.text,
+        face,
         x: target.x + offset_x,
         y: target.y + offset_y,
         height: target.height,
@@ -115,6 +130,7 @@ pub(super) fn draw_panels(
         renderer.render_ime_preedit(
             surface_view,
             preedit.text,
+            preedit.face,
             preedit.x,
             preedit.y,
             preedit.height,

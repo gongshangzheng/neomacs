@@ -291,6 +291,16 @@ fn ime_preedit_glyph_xs_accumulate_advance() {
     assert_eq!(ime_preedit_glyph_xs([], 100.0, 1.0), Vec::<f32>::new());
 }
 
+/// A degenerate font (`GB18030 Bitmap`: no `head` table, `units_per_em` 0)
+/// gives cosmic an `inf` advance. The x sequence must stay finite so the
+/// caller can still clamp a box width out of it.
+#[test]
+fn ime_preedit_glyph_xs_rejects_non_finite_advances() {
+    let xs = ime_preedit_glyph_xs([f32::INFINITY, f32::NAN, 10.0, 10.0], 100.0, 1.0);
+    assert_eq!(xs, vec![102.0, 102.0, 102.0, 112.0]);
+    assert!(xs.iter().all(|x| x.is_finite()));
+}
+
 /// Overlay chrome text (menu-bar labels, popup items, tooltips) is placed on
 /// the device-pixel grid, the same whole-pixel rule the row text pipeline uses
 /// (`content::snap_glyph_origin`).  The placed quad origin must be integral in
