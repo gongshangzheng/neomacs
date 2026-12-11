@@ -3,7 +3,8 @@ use super::{
     GlyphKey, GlyphPixelKind, RasterizeResult, SampledSubGlyph, SingleCharGlyph, SubGlyph,
     SubpixelBin, SubpixelRequest, WgpuGlyphAtlas, effective_font_size,
     frame_font_bindings_identity, glyph_font_identity, key_uses_default_font_metrics,
-    normalize_subpixel_mask, rasterize_missing_glyph_box, resolved_glyph_stream_identity,
+    cjk_fallback_family, normalize_subpixel_mask, rasterize_missing_glyph_box,
+    resolved_glyph_stream_identity,
 };
 use neomacs_display_protocol::face::Face;
 use neomacs_display_protocol::font::{
@@ -1799,5 +1800,41 @@ fn color_variation_settings_prefer_resolved_coordinates() {
     assert_eq!(
         super::color_variation_settings(&resolved, 700),
         vec![(tag(b"EDPT"), 42.5)]
+    );
+}
+
+/// A renderer-only shaping request with no resolved face must ask for a
+/// Chinese CJK family before cosmic's generic monospace chain, which reaches
+/// `GB18030 Bitmap` (no `head` table, `units_per_em` 0) first. Japanese faces
+/// are never in the list: their ideograph forms read wrong in Chinese text.
+#[test]
+fn cjk_fallback_family_prefers_chinese_faces_only_for_cjk_text() {
+    let all = |_: &str| true;
+    assert_eq!(cjk_fallback_family("你好呀，", all), Some("PingFang SC"));
+    assert_eq!(cjk_fallback_family("你好", all), Some("PingFang SC"));
+    assert_eq!(cjk_fallback_family("。", all), Some("PingFang SC"));
+
+    // Nothing to do for text that needs no CJK face.
+    assert_eq!(cjk_fallback_family("nihao", all), None);
+    assert_eq!(cjk_fallback_family("", all), None);
+
+    // Availability decides, in order.
+    let only = |wanted: &'static str| {
+        move |family: &str| family.eq_ignore_ascii_case(wanted)
+    };
+    assert_eq!(
+        cjk_fallback_family("你好", only("Hiragino Sans GB")),
+        Some("Hiragino Sans GB")
+    );
+    assert_eq!(
+        cjk_fallback_family("你好", only("Songti SC")),
+        Some("Songti SC")
+    );
+    // A Japanese-only catalog yields no pick, so the caller keeps its generic
+    // family rather than silently claiming a Chinese face.
+    assert_eq!(
+        cjk_fallback_family("你好", only("BIZ UDGothic")),
+        None,
+        "BIZ UDGothic must not be selected for Chinese text"
     );
 }

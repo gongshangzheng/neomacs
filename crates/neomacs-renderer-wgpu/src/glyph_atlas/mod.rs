@@ -1259,7 +1259,19 @@ impl WgpuGlyphAtlas {
         if prune_degenerate_fonts && !degenerate_fonts.is_empty() {
             degenerate_fonts.sort_unstable();
             degenerate_fonts.dedup();
+            // Only a face that really reports `units_per_em` 0 is evicted: a
+            // non-finite advance on its own is not proof, and any other
+            // oddity keeps its fallback placement (an accumulating pen with a
+            // finite advance) instead of losing the face.
+            degenerate_fonts.retain(|font_id| {
+                self.font_system
+                    .get_font(*font_id, fontdb::Weight::NORMAL)
+                    .is_some_and(|font| font.metrics().units_per_em == 0)
+            });
             for font_id in &degenerate_fonts {
+                // This is this atlas's own font database (the layout engine
+                // shapes through `FontMetricsService`'s separate FontSystem),
+                // so the eviction is renderer-scoped, not process-wide.
                 tracing::warn!(
                     text,
                     ?font_id,
@@ -1267,18 +1279,20 @@ impl WgpuGlyphAtlas {
                 );
                 self.font_system.db_mut().remove_face(*font_id);
             }
-            // A previously cached composite of this text was built from the
-            // degenerate faces' `inf` advances, so it must not be reused.
-            self.atlas_composed_cache.clear();
-            self.non_drawing_composed_cache.clear();
-            return self.rasterize_text_inner(
-                text,
-                face,
-                x_bin,
-                y_bin,
-                enable_subpixel,
-                false,
-            );
+            if !degenerate_fonts.is_empty() {
+                // A previously cached composite of this text was built from the
+                // degenerate faces' `inf` advances, so it must not be reused.
+                self.atlas_composed_cache.clear();
+                self.non_drawing_composed_cache.clear();
+                return self.rasterize_text_inner(
+                    text,
+                    face,
+                    x_bin,
+                    y_bin,
+                    enable_subpixel,
+                    false,
+                );
+            }
         }
 
         if sub_glyphs.is_empty() {
@@ -2486,6 +2500,16 @@ impl WgpuGlyphAtlas {
         }
     }
 
+    /// Whether this atlas's font database offers a face whose family matches
+    /// `family` (case-insensitively, as fontdb reports platform spellings).
+    fn family_available(&self, family: &str) -> bool {
+        self.font_system.db().faces().any(|face| {
+            face.families
+                .iter()
+                .any(|(name, _language)| name.eq_ignore_ascii_case(family))
+        })
+    }
+
     fn face_to_attrs_for_text(&mut self, text: &str, face: Option<&Face>) -> Attrs<'static> {
         let mut attrs = Attrs::new();
 
@@ -2631,10 +2655,18 @@ impl WgpuGlyphAtlas {
                 attrs = attrs.style(style);
             }
         } else {
-            // An unstyled renderer-only path has no semantic request to
-            // resolve. Use cosmic's deterministic generic without consulting
-            // any platform catalog.
-            attrs = attrs.family(Family::Monospace);
+            // A renderer-only path has no semantic face to resolve. Ask for a
+            // platform CJK family first when the text needs one: cosmic's
+            // generic monospace chain reaches `GB18030 Bitmap` (bitmap strikes
+            // only, no `head` table, `units_per_em` 0) ahead of any usable CJK
+            // face, which turns every shaped advance into `inf`.
+            match cjk_fallback_family(text, |family| self.family_available(family)) {
+                Some(family) => {
+                    let interned = self.intern_family(family);
+                    attrs = attrs.family(Family::Name(interned));
+                }
+                None => attrs = attrs.family(Family::Monospace),
+            }
         }
 
         attrs
@@ -4029,6 +4061,53 @@ fn effective_font_size(face_size: Option<f32>, default_font_size: f32) -> f32 {
         Some(size) if size.is_finite() && size > 0.0 => size,
         _ => default_font_size,
     }
+}
+
+/// Families tried, in order, when a renderer-only shaping request has no
+/// resolved face and the text contains Han characters or CJK punctuation.
+///
+/// Simplified Chinese UI faces come first: `PingFang SC` is the system CJK UI
+/// font, `PingFang TC` and `Hiragino Sans GB` cover the same ideographs, and
+/// `Songti SC` is the system Song face. `BIZ UDGothic` and `Noto Sans CJK` are
+/// deliberately absent: they do carry the glyphs, but their ideograph forms are
+/// Japanese, which reads wrong in Chinese text.
+const CJK_FALLBACK_FAMILIES: &[&str] = &[
+    "PingFang SC",
+    "PingFang TC",
+    "Hiragino Sans GB",
+    "Songti SC",
+];
+
+/// The first family in [`CJK_FALLBACK_FAMILIES`] the caller reports as
+/// available, when `text` needs one.
+pub(crate) fn cjk_fallback_family(
+    text: &str,
+    available: impl Fn(&str) -> bool,
+) -> Option<&'static str> {
+    if !text.chars().any(needs_cjk_face) {
+        return None;
+    }
+    CJK_FALLBACK_FAMILIES
+        .iter()
+        .copied()
+        .find(|family| available(family))
+}
+
+/// Han ideographs and the CJK punctuation a composition carries (the preedit
+/// of a Chinese IME mixes `，` U+FF0C and `。` U+3002 with the ideographs).
+fn needs_cjk_face(ch: char) -> bool {
+    matches!(
+        u32::from(ch),
+        0x3000..=0x303F     // CJK Symbols and Punctuation
+        | 0x3400..=0x4DBF   // CJK Unified Ideographs Extension A
+        | 0x4E00..=0x9FFF   // CJK Unified Ideographs
+        | 0xF900..=0xFAFF   // CJK Compatibility Ideographs
+        | 0xFF00..=0xFFEF   // Halfwidth and Fullwidth Forms
+        | 0x20000..=0x2A6DF // CJK Unified Ideographs Extension B
+        | 0x2A700..=0x2EBEF // Extensions C..F
+        | 0x2F800..=0x2FA1F // CJK Compatibility Ideographs Supplement
+        | 0x30000..=0x323AF // CJK Unified Ideographs Extensions G & H
+    )
 }
 
 #[cfg(test)]
