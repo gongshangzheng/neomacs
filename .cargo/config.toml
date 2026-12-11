@@ -1,0 +1,49 @@
+[alias]
+xtask = "run -p xtask --"
+
+[env]
+# Cargo does not expose the workspace root to member crates. Resolve this
+# workspace-owned variable relative to `.cargo/config.toml`, so package depth
+# never leaks into build scripts or test fixture paths.
+CARGO_WORKSPACE_DIR = { value = "", relative = true, force = true }
+
+# 128 MB stack for test threads.  Conservative GC scans the main thread
+# stack, so we avoid stacker::maybe_grow (which creates separate mmap
+# segments invisible to the scanner) and use a large stack instead.
+RUST_MIN_STACK = "134217728"
+
+# Start every function on a 64-byte line. The bytecode interpreter's shared
+# dispatch block (36 bytes, a third of all executed VM blocks) is served by the
+# x86 uop cache one 64-byte window per cycle; whenever an unrelated edit moved
+# `Vm::run_loop` by 16 or 32 bytes, that block and several hot handlers began
+# straddling a line, and VM-tier cycles swung -12..+22% at identical
+# instruction counts. With 64-byte function starts, identical function code
+# always lands at the same line offsets. The padding sits between functions and
+# never executes. Cargo joins these flags with any `target.<triple>.rustflags`;
+# a RUSTFLAGS environment variable replaces them, so it must repeat this one.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-Cllvm-args=-align-all-functions=6"]
+
+# Keep an ELF Build-ID on every Linux product, including native PGO releases.
+# ELF Linux products map every LOAD 2 MiB-congruent so
+# crates/neomacs/src/text_huge_pages.rs can fold the executable's own text into
+# file-backed 2 MiB pages; see tmp/t12/DESIGN.md. Cargo joins other target
+# blocks' flags; a RUSTFLAGS environment variable still replaces them.
+[target.'cfg(target_os = "linux")']
+rustflags = [
+    "-Clink-arg=-Wl,--build-id",
+    "-Clink-arg=-Wl,-z,max-page-size=0x200000",
+    "-Clink-arg=-Wl,-z,common-page-size=0x200000",
+]
+
+# Link the MSVC C/C++ runtime statically on Windows (`libcmt.lib`,
+# `libcpmt.lib`, `libvcruntime.lib`, `libucrt.lib`) so packaged Windows
+# executables (`neomacs.exe`, `neomacsclient.exe`, `runneomacs.exe`,
+# `cmdproxy.exe`) run on clean Windows 10/11 installations without the Visual
+# C++ Redistributable (`MSVCP140.dll`, `VCRUNTIME140*.dll`). `cc`-compiled
+# C/C++ dependencies (including C++ deps `simdutf` and `libmimalloc-sys`) read
+# `CARGO_CFG_TARGET_FEATURE` and switch from `/MD` to `/MT` automatically.
+# Cargo joins these flags with the `x86_64` block above; a RUSTFLAGS
+# environment variable still replaces them.
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+rustflags = ["-Ctarget-feature=+crt-static"]

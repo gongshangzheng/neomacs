@@ -147,6 +147,8 @@ objc2-app-kit = { workspace = true, features = [
     "NSButton",
     "NSControl",
     "NSColor",
+    "NSColorList",
+    "NSColorSpace",
     "NSFont",
     "NSEvent",
     "NSImage",
@@ -159,6 +161,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSRunningApplication",
     "NSSavePanel",
     "NSScreen",
+    "NSScroller",
     "NSToolbar",
     "NSToolbarItem",
     "NSView",
@@ -171,7 +174,6 @@ neomacs-font-materializer.workspace = true
 neovm-core = { workspace = true, features = ["desktop-font-settings"] }
 # 0.22.9 references GDBusActionGroupClass absent from gio-sys 0.22.8.
 gio = { version = "=0.22.8", default-features = false }
-smithay-clipboard.workspace = true
 x11-dl.workspace = true
 x11rb.workspace = true
 rustix.workspace = true

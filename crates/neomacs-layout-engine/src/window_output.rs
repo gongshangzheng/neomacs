@@ -481,13 +481,14 @@ pub(crate) fn begin_text_window_row(
     begin: DisplayTextRowBegin,
 ) -> usize {
     let display_row_index = begin_display_text_row(output.builder(), begin);
-    output_emitter.begin_display_text_row(
+    output_emitter.begin_display_text_row_with_walk_start(
         evaluator,
         begin.display_row_index,
         begin.row,
         begin.col,
         begin.y,
         begin.x,
+        Some(LispCharPos1::new(begin.start_charpos.get() + 1)),
     );
     display_row_index
 }
@@ -549,13 +550,18 @@ pub(crate) fn transition_text_window_row_with_limit(
 ) -> DisplayTextRowTransition {
     let stop_after_reached = output_emitter
         .measurement_stop_after_charpos
-        .is_some_and(|stop| transition.begin_row.start_charpos > stop);
+        .is_some_and(|stop| {
+            transition.begin_row.start_charpos > stop && output_emitter.has_covered_target(stop)
+        });
     if transition.begin_row.row >= max_rows
         // Equality can be a continuation marker followed by the target's
         // real glyph, or another inserted-string row at the same anchor.
-        || output_emitter
-            .query_target
-            .is_some_and(|target| transition.begin_row.start_charpos > target)
+        // If `target` was a zero-glyph character skipped at a wrap boundary,
+        // allow the following continuation row so `point_for_buffer_pos` and
+        // backward `RowsUntil`/`PixelsUntil` motion can assign `target` to it.
+        || output_emitter.query_target.is_some_and(|target| {
+            transition.begin_row.start_charpos > target && output_emitter.has_covered_target(target)
+        })
         || stop_after_reached
         || output.builder().edit_sync_stops_before(
             transition.begin_row.start_charpos,
@@ -835,6 +841,13 @@ pub(crate) struct TextWindowCursor {
     /// sizes. `None` rounds `x` as before. Affects only the integer snapshot, not
     /// the sub-pixel `x` the GUI renderer draws the caret at.
     pub(crate) grid_x_override: Option<i64>,
+}
+
+pub(crate) enum TextWindowCursorGeometry {
+    Row,
+    Glyph,
+    /// An accepted cursor already owns distinct paint and window geometry.
+    Retained(WindowCursorSnapshot),
 }
 
 /// The cursor's two column identities at the window-output boundary.
@@ -1305,8 +1318,35 @@ pub(crate) struct TextWindowCursorPublicationOutcome {
 }
 
 impl TextWindowCursorPublication {
-    fn resolve(output_builder: &DisplayOutputBuilder, cursor: TextWindowCursor) -> Self {
-        let cursor = cursor.resolve(output_builder);
+    fn resolve(
+        output_builder: &DisplayOutputBuilder,
+        cursor: TextWindowCursor,
+        geometry: TextWindowCursorGeometry,
+    ) -> Self {
+        let mut cursor = cursor.resolve(output_builder);
+        // Lisp reads row geometry. The graphical presentation may use a
+        // smaller font box from the same finalized slot.
+        let live_cursor = match geometry {
+            TextWindowCursorGeometry::Retained(snapshot) => snapshot,
+            TextWindowCursorGeometry::Row | TextWindowCursorGeometry::Glyph => {
+                let snapshot = cursor.window_snapshot();
+                if matches!(geometry, TextWindowCursorGeometry::Glyph)
+                    && let Some(row) = output_builder.current_window_row(cursor.row())
+                    && let Some((top, height, ascent)) =
+                        CursorVisualColumnResolutionRequest::point_glyph_font_box(
+                            row,
+                            cursor.captured.charpos,
+                            cursor.col(),
+                            cursor.captured.style,
+                        )
+                {
+                    cursor.captured.y = cursor.captured.window_top + row.pixel_y + top;
+                    cursor.captured.height = height;
+                    cursor.captured.ascent = ascent;
+                }
+                snapshot
+            }
+        };
         let presentation = match cursor.captured.role {
             TextWindowCursorRole::Active => {
                 TextWindowCursorPresentation::Active(cursor.phys_cursor())
@@ -1321,7 +1361,7 @@ impl TextWindowCursorPublication {
             row: cursor.row(),
             row_col: cursor.col(),
             style: cursor.captured.style,
-            live_cursor: cursor.window_snapshot(),
+            live_cursor,
         }
     }
 
@@ -1369,8 +1409,9 @@ pub(crate) fn publish_text_window_cursor(
     mut output: TextWindowOutputTarget<'_>,
     output_emitter: &mut WindowOutputEmitter,
     cursor: TextWindowCursor,
+    geometry: TextWindowCursorGeometry,
 ) -> TextWindowCursorPublicationOutcome {
-    let publication = TextWindowCursorPublication::resolve(output.builder(), cursor);
+    let publication = TextWindowCursorPublication::resolve(output.builder(), cursor, geometry);
     publication.publish(output, output_emitter)
 }
 
@@ -1503,12 +1544,32 @@ impl WindowChromeStringState {
     }
 }
 
+/// Typed `(string_index, charpos)` coordinate inside a window's
+/// `PresentedWindowDisplayStrings` table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DisplayStringGlyphPos {
+    pub(crate) string_index: u32,
+    pub(crate) charpos: u32,
+}
+
+impl DisplayStringGlyphPos {
+    pub(crate) const fn new(string_index: u32, charpos: u32) -> Self {
+        Self {
+            string_index,
+            charpos,
+        }
+    }
+}
+
 /// Per-window accumulator for `'display` replacement string objects and their
 /// emitted glyph coordinates, mirroring [`WindowChromeStringState`].
 #[derive(Debug)]
 enum WindowDisplayStringState {
     Building {
         strings: Vec<neovm_core::tagged::transport::SharedRoot>,
+        /// Lisp `eq` identity (`Value::bits`) of each entry in `strings`, so
+        /// registration dedupes by object in O(1) instead of scanning.
+        string_index: rustc_hash::FxHashMap<usize, u32>,
         committed_glyphs: Vec<PresentedDisplayStringGlyph>,
         current_row_glyphs: Vec<(usize, PresentedDisplayStringGlyph)>,
     },
@@ -1522,6 +1583,7 @@ impl WindowDisplayStringState {
     fn empty() -> Self {
         Self::Building {
             strings: Vec::new(),
+            string_index: rustc_hash::FxHashMap::default(),
             committed_glyphs: Vec::new(),
             current_row_glyphs: Vec::new(),
         }
@@ -1531,14 +1593,24 @@ impl WindowDisplayStringState {
         &mut self,
     ) -> (
         &mut Vec<neovm_core::tagged::transport::SharedRoot>,
+        &mut rustc_hash::FxHashMap<usize, u32>,
         &mut Vec<PresentedDisplayStringGlyph>,
         &mut Vec<(usize, PresentedDisplayStringGlyph)>,
     ) {
         if let Self::ReusedFrozen(previous) = self {
             let strings = previous.strings().to_vec();
+            let mut string_index = rustc_hash::FxHashMap::default();
+            for (index, root) in strings.iter().enumerate() {
+                if let (Some(value), Ok(index)) =
+                    (root.value_on_current_mutator(), u32::try_from(index))
+                {
+                    string_index.entry(value.bits()).or_insert(index);
+                }
+            }
             let committed_glyphs = previous.glyphs().to_vec();
             *self = Self::Building {
                 strings,
+                string_index,
                 committed_glyphs,
                 current_row_glyphs: Vec::new(),
             };
@@ -1546,20 +1618,21 @@ impl WindowDisplayStringState {
         match self {
             Self::Building {
                 strings,
+                string_index,
                 committed_glyphs,
                 current_row_glyphs,
-            } => (strings, committed_glyphs, current_row_glyphs),
+            } => (strings, string_index, committed_glyphs, current_row_glyphs),
             Self::ReusedFrozen(_) => unreachable!(),
         }
     }
 
     fn register_string(&mut self, evaluator: &Context, value: neovm_core::Value) -> Option<u32> {
-        let (strings, _, _) = self.ensure_building();
-        if let Some(index) = strings.iter().position(|root| {
-            root.value_on_current_mutator()
-                .is_some_and(|existing| existing == value)
-        }) {
-            return u32::try_from(index).ok();
+        let (strings, string_index, _, _) = self.ensure_building();
+        // Dedupe by Lisp `eq` (GNU stores `glyph->object = it->object`,
+        // `src/xdisp.c:32224`), never by `equal`: two same-text strings with
+        // different properties are distinct objects.
+        if let Some(&index) = string_index.get(&value.bits()) {
+            return Some(index);
         }
         // SAFETY: `value` belongs to `evaluator`'s installed mutator and is
         // rooted by the buffer/overlay display property during layout.
@@ -1567,16 +1640,17 @@ impl WindowDisplayStringState {
         let root = roots.pop()?;
         let index = u32::try_from(strings.len()).ok()?;
         strings.push(root);
+        string_index.insert(value.bits(), index);
         Some(index)
     }
 
     fn push_current_row_glyph(&mut self, point_idx: usize, glyph: PresentedDisplayStringGlyph) {
-        let (_, _, current_row_glyphs) = self.ensure_building();
+        let (_, _, _, current_row_glyphs) = self.ensure_building();
         current_row_glyphs.push((point_idx, glyph));
     }
 
     fn push_committed_glyph(&mut self, glyph: PresentedDisplayStringGlyph) {
-        let (_, committed_glyphs, _) = self.ensure_building();
+        let (_, _, committed_glyphs, _) = self.ensure_building();
         committed_glyphs.push(glyph);
     }
 
@@ -1622,10 +1696,20 @@ impl WindowDisplayStringState {
         if sources.is_empty() {
             return;
         }
-        let (strings, committed_glyphs, _) = self.ensure_building();
+        let (strings, string_index, committed_glyphs, _) = self.ensure_building();
         let Ok(base) = u32::try_from(strings.len()) else {
             return;
         };
+        for (offset, root) in sources.strings().iter().enumerate() {
+            if let (Some(value), Some(index)) = (
+                root.value_on_current_mutator(),
+                u32::try_from(offset)
+                    .ok()
+                    .and_then(|offset| base.checked_add(offset)),
+            ) {
+                string_index.entry(value.bits()).or_insert(index);
+            }
+        }
         strings.extend(sources.strings().iter().cloned());
         committed_glyphs.extend(sources.glyphs().iter().copied().map(|mut glyph| {
             glyph.string_index = glyph.string_index.saturating_add(base);
@@ -1637,6 +1721,7 @@ impl WindowDisplayStringState {
         match self {
             Self::Building {
                 mut strings,
+                string_index: _,
                 mut committed_glyphs,
                 current_row_glyphs,
             } => {
@@ -1895,7 +1980,7 @@ pub(crate) struct WindowOutputEmitter {
     chrome_strings: WindowChromeStringState,
     display_strings: WindowDisplayStringState,
     active_display_string_index: Option<u32>,
-    pending_display_string_row_end: Option<(u32, u32)>,
+    pending_display_string_row_end: Option<DisplayStringGlyphPos>,
 }
 
 /// One exclusive observation of every ordered string at an EOB anchor.
@@ -2138,7 +2223,7 @@ impl WindowOutputEmitter {
             }
         }
         if let Some(pos) = first_buffer_pos {
-            self.geometry.note_row_walk_start(pos);
+            self.geometry.note_row_hscroll_start(pos);
         }
         if let Some((pos, x, col, height)) = hidden_query {
             if let Some(clip) = self.canonical_graphical_hscroll.as_mut() {
@@ -2255,6 +2340,7 @@ impl WindowOutputEmitter {
             );
             return;
         }
+        self.geometry.reserve_points(spans.len());
         for span in spans {
             self.emit_text_output_span(evaluator, span);
         }
@@ -2613,7 +2699,7 @@ impl WindowOutputEmitter {
         &mut self,
         buffer_pos: LispCharPos1,
         cell: Option<DisplayRowTerminatorCell>,
-        string_pos: Option<(u32, u32)>,
+        string_pos: Option<DisplayStringGlyphPos>,
     ) {
         self.pending_display_string_row_end = string_pos;
         self.geometry.note_display_string_row_end(buffer_pos, cell)
@@ -2627,8 +2713,12 @@ impl WindowOutputEmitter {
         &mut self,
         buffer_pos: LispCharPos1,
         kind: crate::display_origin::OverlayStringKind,
+        cell: Option<DisplayRowTerminatorCell>,
+        string_pos: Option<DisplayStringGlyphPos>,
     ) {
-        self.geometry.note_overlay_string_row_end(buffer_pos, kind)
+        self.pending_display_string_row_end = string_pos;
+        self.geometry
+            .note_overlay_string_row_end(buffer_pos, kind, cell)
     }
 
     pub(crate) fn mark_eob_overlay_motion_incomplete(&mut self, anchor: LispCharPos1) {
@@ -2674,6 +2764,22 @@ impl WindowOutputEmitter {
 
     pub(crate) fn note_row_walk_start(&mut self, buffer_pos: LispCharPos1) {
         self.geometry.note_row_walk_start(buffer_pos)
+    }
+
+    pub(crate) fn note_row_hscroll_start(&mut self, buffer_pos: LispCharPos1) {
+        self.geometry.note_row_hscroll_start(buffer_pos)
+    }
+
+    pub(crate) fn note_row_invisible_prefix_start(&mut self, buffer_pos: LispCharPos1) {
+        self.geometry.note_row_invisible_prefix_start(buffer_pos)
+    }
+
+    pub(crate) fn note_invisible_fontification_stop(
+        &mut self,
+        start: LispCharPos1,
+        end: LispCharPos1,
+    ) {
+        self.geometry.note_invisible_fontification_stop(start, end)
     }
 
     pub(crate) fn note_row_terminator(&mut self, terminator: DisplayRowTerminator) {
@@ -2820,9 +2926,15 @@ impl WindowOutputEmitter {
         height: f32,
         row: usize,
         col: usize,
+        string_pos: Option<DisplayStringGlyphPos>,
     ) {
-        self.geometry
-            .push_text_overlay_string_point(buffer_pos, glyph_x, glyph_y, width, height, row, col)
+        let point_idx = self.geometry.display_point_len();
+        if let Some(glyph) = self.geometry.push_text_overlay_string_point(
+            buffer_pos, glyph_x, glyph_y, width, height, row, col, string_pos,
+        ) {
+            self.display_strings
+                .push_current_row_glyph(point_idx, glyph);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2840,6 +2952,22 @@ impl WindowOutputEmitter {
         let (x, col) = self.project_source_end(row, x, col);
         self.geometry
             .push_text_insertion_boundary(buffer_pos, x, y, width, height, row, col)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_sourceless_text_insertion_boundary(
+        &mut self,
+        buffer_pos: LispCharPos1,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        row: usize,
+        col: usize,
+    ) {
+        let (x, col) = self.project_source_end(row, x, col);
+        self.geometry
+            .push_sourceless_text_insertion_boundary(buffer_pos, x, y, width, height, row, col)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2951,6 +3079,7 @@ impl WindowOutputEmitter {
         });
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_display_text_row(
         &mut self,
         evaluator: &mut Context,
@@ -2960,6 +3089,28 @@ impl WindowOutputEmitter {
         y: f32,
         x: f32,
     ) {
+        self.begin_display_text_row_with_walk_start(
+            evaluator,
+            display_row_index,
+            row,
+            col,
+            y,
+            x,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_display_text_row_with_walk_start(
+        &mut self,
+        evaluator: &mut Context,
+        display_row_index: usize,
+        row: usize,
+        col: usize,
+        y: f32,
+        x: f32,
+        walk_start: Option<LispCharPos1>,
+    ) {
         self.current_automatic_mini_row_end = AutomaticMiniRowEnd::Ordinary;
         self.canonical_graphical_hscroll = None;
         self.geometry.note_query_y(y);
@@ -2967,12 +3118,13 @@ impl WindowOutputEmitter {
         let output_col = col as i64;
         let output_y = (y - self.geometry.window_top).round() as i64;
         let output_x = (x - self.geometry.text_x).round() as i64;
-        self.begin_current_row_progress(
+        self.geometry.begin_current_row_progress_with_walk_start(
             Some(display_row_index),
             output_row,
             output_col,
             output_y,
             output_x,
+            walk_start,
         );
         let _ = self.with_live_update(evaluator, |update| {
             update.output_cursor_to_coords(output_row, output_col, output_y, output_x)
@@ -3095,12 +3247,17 @@ impl WindowOutputEmitter {
         self.geometry.note_truncated_end(end);
     }
 
+    pub(crate) fn has_covered_target(&self, target: LayoutCharPos0) -> bool {
+        self.geometry
+            .has_covered_target(LispCharPos1::new(target.get() + 1))
+    }
+
     pub(crate) fn push_text_row(&mut self, metrics: DisplayTextRowMetrics) {
         self.previous_automatic_mini_row_end = self.current_automatic_mini_row_end;
         self.current_automatic_mini_row_end = AutomaticMiniRowEnd::Ordinary;
         let emitted_display_string_end = self.geometry.push_text_row(metrics);
         self.display_strings.commit_current_row();
-        if let (Some((row, x, col, buffer_pos)), Some((string_index, charpos))) = (
+        if let (Some((row, x, col, buffer_pos)), Some(string_pos)) = (
             emitted_display_string_end,
             self.pending_display_string_row_end.take(),
         ) {
@@ -3110,8 +3267,8 @@ impl WindowOutputEmitter {
                     x,
                     col,
                     buffer_pos,
-                    string_index,
-                    charpos,
+                    string_index: string_pos.string_index,
+                    charpos: string_pos.charpos,
                 });
         } else {
             self.pending_display_string_row_end = None;
@@ -3155,6 +3312,13 @@ impl WindowOutputEmitter {
 
     pub(crate) fn set_phys_cursor(&mut self, cursor: WindowCursorSnapshot) {
         self.phys_cursor = Some(cursor);
+    }
+
+    /// Discard any pre-clamp cursor captured for this window before
+    /// installing a relocated cursor in place.
+    pub(crate) fn clear_cursors(&mut self) {
+        self.logical_cursor = None;
+        self.phys_cursor = None;
     }
 
     /// The physical cursor published for this window so far, if any.
@@ -3252,6 +3416,7 @@ impl WindowOutputEmitter {
             line_number_row_capacity: prepared_rows.line_number_row_capacity,
             buffer_modiff,
             layout_freshness,
+            invisible_entry_starts: prepared_rows.invisible_entry_starts,
             window_end_record: None,
             ..Default::default()
         };

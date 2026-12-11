@@ -864,14 +864,6 @@ impl Context {
 
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
-    pub fn collect_hash_table_test_registry_gc_roots_for_test(&self, roots: &mut Vec<Value>) {
-        crate::emacs_core::builtins::collect_hash_table_test_registry_gc_roots(
-            &self.hash_table_test_registry,
-            roots,
-        );
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
     pub fn collect_ccl_registry_gc_roots_for_test(&self, roots: &mut Vec<Value>) {
         neovm_text::emacs_core::ccl::collect_ccl_registry_gc_roots(&self.ccl_registry, roots);
     }
@@ -905,15 +897,17 @@ impl Context {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     #[inline]
-    pub fn require_stack(&self) -> &[SymId] {
-        &self.require_stack
+    /// The World's `require_nesting_list`, oldest first.
+    pub fn require_stack(&self) -> Vec<SymId> {
+        self.require_stack.to_oldest_first()
     }
 
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     #[inline]
-    pub fn loads_in_progress(&self) -> &[neovm_value::heap_types::LispString] {
-        &self.loads_in_progress
+    /// The World's `Vloads_in_progress`, oldest first.
+    pub fn loads_in_progress(&self) -> Vec<neovm_value::heap_types::LispString> {
+        self.loads_in_progress.to_oldest_first()
     }
 
     #[cfg(any(test, feature = "test-support"))]

@@ -334,7 +334,7 @@ objc2-web-kit = { version = "0.3", features = [
 ] }
 wayland-backend = { version = "0.3.15", features = ["client_system", "dlopen"] }
 wayland-client = { version = "0.31.14", features = ["system", "dlopen"] }
-wayland-protocols = { version = "0.32.12", features = ["client", "staging"] }
+wayland-protocols = { version = "0.32.12", features = ["client", "staging", "unstable"] }
 ash = "0.38"
 pollster = "1.0"
 resvg = "0.47"
@@ -353,7 +353,6 @@ swash = "0.2.9"
 fontdb = "0.23"
 ttf-parser = "0.25"
 arboard = "3.4"
-smithay-clipboard = "0.7.3"
 
 # GStreamer (video)
 gstreamer = "0.25"
@@ -399,7 +398,7 @@ webpki-roots = "1.0"
 rustls-pki-types = "1"
 
 # Windows
-windows-sys = { version = "0.61", features = ["Win32_Devices_Communication", "Win32_Foundation", "Win32_Globalization", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Devices_Communication", "Win32_Foundation", "Win32_Globalization", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 # Dev / test
 proptest = "1.6"
@@ -571,8 +570,10 @@ winit = { git = "https://github.com/neomacs-deps/winit", rev = "5a3420e71a9efda7
 # not reject the coalesced state with wl_surface invalid_size at scale 2 (decorated fullscreen).
 sctk-adwaita = { git = "https://github.com/neomacs-deps/sctk-adwaita", rev = "2cf76b09b5c2044305baa493d9929fe8d5a8856c" }
 # `neomacs` branch (based on the upstream v30 line).
-# Native presentation IDs/timestamps; see the Vulkan timing seam in this fork.
-wgpu-hal = { git = "https://github.com/neomacs-deps/wgpu", rev = "9717f9fe277beec2c98df550662a626f8fc0248c" }
+# Native presentation IDs/timestamps (Vulkan timing seam) and checked
+# `eglGetPlatformDisplay` returning `InstanceError` instead of panicking when
+# an EGL driver returns `EGL_NO_DISPLAY` with `EGL_SUCCESS`.
+wgpu-hal = { git = "https://github.com/neomacs-deps/wgpu", rev = "d8bf664393b1b964959d5afe94c6c1c4092e243d" }
 # `neomacs` branch (based on neomacs-variable-weight-match).
 # Scoped font-cache insertion is maintained in the cosmic-text fork.
 cosmic-text = { git = "https://github.com/neomacs-deps/cosmic-text", rev = "5951ae9b0a4c794e594c56f596ba04e5f57416a1" }
@@ -589,3 +590,8 @@ freetype-sys = { git = "https://github.com/neomacs-deps/freetype-sys", rev = "a4
 # to the registry's `zune-jpeg` 0.5.15 and `zune-core` 0.5.1.
 zune-jpeg = { git = "https://github.com/neomacs-deps/zune-image", rev = "39dd805e32d74b2092405b5da0bec86747f04e34" }
 zune-core = { git = "https://github.com/neomacs-deps/zune-image", rev = "39dd805e32d74b2092405b5da0bec86747f04e34" }
+# `neomacs` branch (based on v3.6.1, a3750c79).
+# Exposes `GetExtLinux::text_with_ownership` on Linux X11 so callers know
+# whether `arboard`'s own selection window served the text locally on the same
+# X11 connection that issued `SetSelectionOwner` (zero race, zero extra socket).
+arboard = { git = "https://github.com/neomacs-deps/arboard", rev = "ec7cdd607fa24ee7b16a705faf7ad6d7300051f4" }

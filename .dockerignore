@@ -1,0 +1,14 @@
+rust/neomacs-display/target/
+target/
+tmp/
+dist/
+result
+.git
+*.o
+*.elc
+src/emacs
+src/emacs-30.*
+src/bootstrap-emacs
+lib-src/etags
+lib-src/ctags
+lib-src/ebrowse

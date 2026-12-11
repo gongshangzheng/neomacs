@@ -124,16 +124,21 @@ impl<'era> MutatorPermit<'era> {
             let thread = std::thread::current().id();
             state.owner_thread = Some(thread);
             state.phase = EntryPhase::Running;
-            state.rendezvous.mode = if gate.rendezvous.phase == super::rendezvous::Phase::Idle {
+            let started_running = gate.rendezvous.phase == super::rendezvous::Phase::Idle;
+            state.rendezvous.mode = if started_running {
                 super::rendezvous::Mode::Running
             } else {
                 super::rendezvous::Mode::StartingStopped
             };
-            Ok((local, thread))
+            Ok((local, thread, started_running))
         })();
         match result {
-            Ok((local, thread)) => {
+            Ok((local, thread, started_running)) => {
                 self.armed = false;
+                let mut reclaim = self.registry.reclaim.register_owner(&self.entry);
+                if started_running {
+                    reclaim.enter_pin();
+                }
                 Ok(Mutator {
                     registry: self.registry,
                     entry: Arc::clone(&self.entry),
@@ -144,6 +149,7 @@ impl<'era> MutatorPermit<'era> {
                     run_admitted: false,
                     young_loan: false,
                     protocol: super::rendezvous::OwnerLocal::default(),
+                    reclaim: Some(Box::new(reclaim)),
                     _thread: PhantomData,
                 })
             }
@@ -240,6 +246,11 @@ pub struct Mutator<'era> {
     young_loan: bool,
     pub(super) protocol: super::rendezvous::OwnerLocal,
     _thread: PhantomData<Rc<()>>,
+    /// Per-owner always-on QSBR/epoch reclamation participant and `RetireBag`
+    /// (G6, `PVM-ARCHITECTURE.md` r7 §5.5). `None` ONLY while temporarily lent
+    /// to this same OS thread's attached `Context` during a serial turn so each
+    /// parallel owner thread owns exactly ONE participant across both roles.
+    pub(super) reclaim: Option<Box<super::super::qsbr_reclaim::ReclaimParticipant>>,
 }
 impl std::fmt::Debug for Mutator<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -315,6 +326,230 @@ impl<'era> Mutator<'era> {
         Arc::clone(&self.entry)
     }
 
+    /// Attempt to refill `book` with `1..=want_blocks` whole cons blocks from
+    /// this era's stop-free `EraConsBlockPool` without requesting an
+    /// `AllStopped` keeper stop.
+    ///
+    /// Returns:
+    /// - `Ok(StopFreeRefillOutcome::Granted { blocks })` when at least one
+    ///   block was handed out and bound to `book`; the caller may immediately
+    ///   carve a fresh run via `OwnerEraReserve::carve_cons_detached`.
+    /// - `Ok(StopFreeRefillOutcome::BudgetExhausted)` when the current GC
+    ///   cycle's atomic pacing budget is spent; the caller falls back to the
+    ///   stopped refill / collection path.
+    /// - `Ok(StopFreeRefillOutcome::Frozen)` when the keeper has frozen the
+    ///   pool for `AllStopped` adoption, a stop is pending on this owner, or
+    ///   the era is tearing down; the caller falls back to the stopped path.
+    #[cold]
+    #[inline(never)]
+    pub fn try_refill_owner_cons_stop_free(
+        &self,
+        book: &mut super::super::OwnerEraReserve,
+        want_blocks: usize,
+    ) -> Result<super::super::StopFreeRefillOutcome, super::super::ReserveError> {
+        use super::super::cons_allocator::OwnerConsLease;
+        use super::super::era_cons_pool::protocol::HandoutOutcome;
+        use super::super::{OwnerEraReserve, ReserveError, StopFreeRefillOutcome};
+
+        if self.thread != std::thread::current().id() {
+            return Err(ReserveError::ForeignOwner);
+        }
+        if self.registry.park.poisoned.load(Ordering::Acquire) {
+            return Err(ReserveError::CollectorBusy);
+        }
+        if !book.owner_matches_key(self.entry.key) {
+            return Err(ReserveError::ForeignOwner);
+        }
+        book.check_heap_identity(self.registry.heap)?;
+        const STOP_FREE_FREEZE_POLL_BITS: u64 =
+            MutatorEntry::POLL_STOP_REQUESTED | MutatorEntry::POLL_CLOSING;
+        if self.poll_word_load() & STOP_FREE_FREEZE_POLL_BITS != 0 {
+            return Ok(StopFreeRefillOutcome::Frozen);
+        }
+        let existing_lease = book.prepare_stop_free_refill()?;
+        let book_id = book.identity();
+        if let Some(existing_lease) = existing_lease {
+            let bound = self.entry.active_cons_book_id.load(Ordering::Acquire);
+            if bound != book_id {
+                return Err(ReserveError::NotOwnersBook);
+            }
+            match self
+                .registry
+                .era_cons_pool
+                .try_handout(want_blocks, |metas| {
+                    OwnerEraReserve::append_stop_free_ranges_to_lease(&existing_lease, metas);
+                    Ok(None)
+                }) {
+                HandoutOutcome::Granted(metas) => {
+                    self.registry
+                        .owner_cons_grant_epoch
+                        .fetch_add(1, Ordering::Release);
+                    book.note_stop_free_append();
+                    Ok(StopFreeRefillOutcome::Granted {
+                        blocks: metas.len(),
+                    })
+                }
+                HandoutOutcome::BudgetExhausted => Ok(StopFreeRefillOutcome::BudgetExhausted),
+                HandoutOutcome::Frozen => Ok(StopFreeRefillOutcome::Frozen),
+                HandoutOutcome::CommitRejected => Err(ReserveError::InvalidReserve),
+            }
+        } else {
+            let bound_fresh = match self.entry.active_cons_book_id.compare_exchange(
+                0,
+                book_id,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => true,
+                Err(existing) if existing == book_id => false,
+                Err(_) => return Err(ReserveError::NotOwnersBook),
+            };
+            let registration = self.entry.key.registration();
+            let mut created_lease: Option<Arc<OwnerConsLease>> = None;
+            let outcome = self
+                .registry
+                .era_cons_pool
+                .try_handout(want_blocks, |metas| {
+                    let ranges = metas.iter().map(|meta| meta.into_range()).collect();
+                    let lease = Arc::new(OwnerConsLease {
+                        owner_key: self.registry.era_cons_pool.mint_owner_cons_key(),
+                        registration: Some(registration),
+                        open_run: AtomicBool::new(false),
+                        returned: AtomicBool::new(false),
+                        pending_pacing_conses: AtomicUsize::new(0),
+                        blocks: Mutex::new(ranges),
+                    });
+                    created_lease = Some(Arc::clone(&lease));
+                    Ok(Some(lease))
+                });
+            match outcome {
+                HandoutOutcome::Granted(metas) => {
+                    let lease = created_lease.expect("stop-free commit created lease");
+                    {
+                        let mut queue = self
+                            .registry
+                            .owner_cons_retire
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        queue
+                            .leased
+                            .entry(registration)
+                            .or_default()
+                            .push(Arc::downgrade(&lease));
+                    }
+                    self.registry
+                        .owner_cons_grant_epoch
+                        .fetch_add(1, Ordering::Release);
+                    book.install_stop_free_lease(self.registry.heap, lease);
+                    Ok(StopFreeRefillOutcome::Granted {
+                        blocks: metas.len(),
+                    })
+                }
+                HandoutOutcome::BudgetExhausted => {
+                    if bound_fresh {
+                        let _ = self.entry.active_cons_book_id.compare_exchange(
+                            book_id,
+                            0,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                    Ok(StopFreeRefillOutcome::BudgetExhausted)
+                }
+                HandoutOutcome::Frozen => {
+                    if bound_fresh {
+                        let _ = self.entry.active_cons_book_id.compare_exchange(
+                            book_id,
+                            0,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                    Ok(StopFreeRefillOutcome::Frozen)
+                }
+                HandoutOutcome::CommitRejected => {
+                    if bound_fresh {
+                        let _ = self.entry.active_cons_book_id.compare_exchange(
+                            book_id,
+                            0,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                    Err(ReserveError::InvalidReserve)
+                }
+            }
+        }
+    }
+
+    /// Always-on QSBR/epoch reclamation participant owned by this mutator (G6).
+    #[inline]
+    pub fn reclaim(&self) -> &super::super::qsbr_reclaim::ReclaimParticipant {
+        self.reclaim
+            .as_deref()
+            .expect("Mutator ReclaimParticipant is lent to Context during serial turn")
+    }
+
+    /// Mutable access to this mutator's QSBR/epoch participant and `RetireBag`
+    /// (G6).
+    #[inline]
+    pub fn reclaim_mut(&mut self) -> &mut super::super::qsbr_reclaim::ReclaimParticipant {
+        self.reclaim
+            .as_deref_mut()
+            .expect("Mutator ReclaimParticipant is lent to Context during serial turn")
+    }
+
+    /// True iff this `Mutator`'s single `ReclaimParticipant` is currently lent
+    /// to an attached serial `Context` (Item 4 / N6).
+    #[inline]
+    pub fn reclaim_is_lent(&self) -> bool {
+        self.reclaim.is_none()
+    }
+
+    /// Temporarily lend this owner thread's single `ReclaimParticipant` to its
+    /// attached `Context` during a serial turn so the OS thread never creates
+    /// a second participant (Item 4).
+    #[inline]
+    pub fn take_reclaim_for_serial_turn(
+        &mut self,
+    ) -> Option<Box<super::super::qsbr_reclaim::ReclaimParticipant>> {
+        self.reclaim.take()
+    }
+
+    /// Return this owner thread's single `ReclaimParticipant` from its
+    /// `Context` when the serial turn detaches (Item 4).
+    #[inline]
+    pub fn restore_reclaim_from_serial_turn(
+        &mut self,
+        participant: Box<super::super::qsbr_reclaim::ReclaimParticipant>,
+    ) {
+        debug_assert!(
+            self.reclaim.is_none(),
+            "Mutator already holds its ReclaimParticipant"
+        );
+        self.reclaim = Some(participant);
+    }
+
+    /// Centrally ensure this owner's QSBR participant is pinned whenever it
+    /// enters or observes `Mode::Running` (including promotion from
+    /// `Mode::StartingStopped` via keeper's `finish_debt`, Item 2).
+    ///
+    /// Fails closed (N6) if the participant is currently lent/missing when an
+    /// owner enters parallel `Mode::Running` (`run_access`, `try_apply`,
+    /// `wait_started`).
+    #[inline]
+    pub(super) fn ensure_reclaim_pinned_for_running(&mut self) {
+        let reclaim = self.reclaim.as_deref_mut().expect(
+            "G6 N6 invariant violated: Mutator entered Mode::Running while its ReclaimParticipant is lent/missing",
+        );
+        reclaim.ensure_pinned();
+    }
+
+    /// Heap's always-on QSBR/epoch reclamation registry (G6).
+    #[inline]
+    pub fn reclaim_registry(&self) -> &Arc<super::super::qsbr_reclaim::ReclaimRegistry> {
+        &self.registry.reclaim
+    }
     /// Read-only raw pointer to this owner's cacheline-isolated safepoint poll
     /// word (`*const u64`, never `&AtomicU64`).
     ///
@@ -416,6 +651,10 @@ impl<'era> Mutator<'era> {
         if !PhaseLine::admissible(phase) {
             return Err(self.admission_backout());
         }
+        // Centrally pin QSBR before handing out `RunAccess` so an owner
+        // promoted from `Mode::StartingStopped` to `Mode::Running` by the
+        // keeper's `finish_debt` can never execute unpinned (Item 2).
+        self.ensure_reclaim_pinned_for_running();
         self.run_admitted = true;
         Ok(RunAccess {
             owner: self,

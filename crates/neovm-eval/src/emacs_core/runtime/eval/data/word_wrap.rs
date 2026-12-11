@@ -39,9 +39,11 @@ pub fn word_wrap_policy_for_buffer(buffer: &Buffer, mode: WordWrapMode) -> WordW
     }
     #[cfg(test)]
     WORD_WRAP_POLICY_REBUILDS.with(|count| count.set(count.get() + 1));
-    let (runs, dependencies) = collection_reads::capture(|| {
-        category_bit_runs_in_table_masked(table, WordWrapCategories::BIT_MASK).unwrap_or_default()
-    });
+    let (runs, dependencies) =
+        collection_reads::capture_for_memo(collection_reads::ReleasableMemoKind::WordWrap, || {
+            category_bit_runs_in_table_masked(table, WordWrapCategories::BIT_MASK)
+                .unwrap_or_default()
+        });
     let policy = WordWrapPolicy::category_from_runs(runs);
     buffer.store_word_wrap_policy_cache(dependencies.map(|dependencies| {
         std::rc::Rc::new(CachedWordWrapPolicy::new(
@@ -593,7 +595,7 @@ mod tests {
                  (aset u ?a 'unrelated))"#,
         );
         let uniprop_like = eval_ok(&mut ctx, "(make-char-table 'char-code-property-table)");
-        neovm_value::chartab::set_char_table_ascii(uniprop_like, neovm_value::value::Value::NIL);
+        neovm_value::chartab::set_char_table_ascii(uniprop_like, neovm_value::value::Value::T);
 
         // F5: unrelated bool-vector writes (like ansi-color basic-faces / bool-vector-intersection).
         eval_ok(

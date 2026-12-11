@@ -138,6 +138,12 @@ global_state! {
     face_table: FaceTable,
     /// The face table's materialized source (xfaces.c frame caches).
     materialized_face_table_source: Option<(neovm_value::display_vocab::FrameId, u64)>,
+    /// lread.c `Vloads_in_progress` (:237): a static, shared by every
+    /// thread, so "Recursive load" counts across threads (r7 B9).
+    loads_in_progress: super::ConsStack<neovm_value::heap_types::LispString>,
+    /// fns.c `require_nesting_list` (:3768): a static, shared by every
+    /// thread, so "Recursive `require'" counts across threads (r7 B9).
+    require_stack: super::ConsStack<SymId>,
     /// xmenu.c menu-bar rebuild generation.
     menu_bar_rebuild_generation: u64,
     /// xdisp.c last redisplay's inputs.
@@ -213,6 +219,8 @@ impl GlobalState {
             command_loop,
             face_table: FaceTable::new(),
             materialized_face_table_source: None,
+            loads_in_progress: super::ConsStack::default(),
+            require_stack: super::ConsStack::default(),
             menu_bar_rebuild_generation: 0,
             last_redisplay_signature: None,
             pending_safe_funcalls: Vec::new(),
@@ -233,6 +241,145 @@ impl GlobalState {
             mode_line_output: Default::default(),
             gc_symbol_census: Default::default(),
         }
+    }
+
+    /// Visit every GC root held directly by [`GlobalState`] (used by stopped
+    /// parallel-era collection in `Baton::collect_parallel_world_roots`).
+    #[inline]
+    pub(crate) fn trace_world_roots(
+        &self,
+        group: &mut dyn FnMut(&'static str),
+        visit: &mut dyn FnMut(Value),
+    ) {
+        self.trace_world_roots_inner::<true>(group, visit);
+    }
+
+    /// Visit the World-only manager/cache roots held by [`GlobalState`] (used
+    /// by serial GC in `Context::trace_root_groups::<true>`, which visits the
+    /// inline `Context`-mirrored slots earlier in the walk).
+    #[inline]
+    pub(crate) fn trace_world_manager_roots(
+        &self,
+        group: &mut dyn FnMut(&'static str),
+        visit: &mut dyn FnMut(Value),
+    ) {
+        self.trace_world_roots_inner::<false>(group, visit);
+    }
+
+    /// Single canonical root enumerator for [`GlobalState`].
+    ///
+    /// Exhaustively destructures `Self` so adding any new field to
+    /// [`GlobalState`] fails compilation until it is either traced here or
+    /// explicitly documented as non-`Value`.
+    #[inline]
+    fn trace_world_roots_inner<const INCLUDE_INLINE_SLOTS: bool>(
+        &self,
+        group: &mut dyn FnMut(&'static str),
+        visit: &mut dyn FnMut(Value),
+    ) {
+        let Self {
+            cached_system_name,
+            xwidgets,
+            processes,
+            selected_global_map,
+            registers,
+            bookmarks,
+            abbrevs,
+            rectangle,
+            interactive,
+            minibuffers,
+            current_message,
+            loads_in_progress,
+            modes,
+            threads,
+            kmacro,
+            command_loop,
+            face_table,
+            last_redisplay_signature,
+            pending_safe_funcalls,
+            gstring_shape_cache,
+            native_menu_bar_dispatch,
+            native_tool_bar_dispatch,
+            // Non-`Value` scalar / Rust-only fields (no GC roots):
+            interactive_minibuffer_read_count: _,
+            echo_area_buffers: _,
+            minibuffer_selected_window: _,
+            active_minibuffer_window: _,
+            daemon: _,
+            quit_char: _,
+            materialized_face_table_source: _,
+            menu_bar_rebuild_generation: _,
+            // Symbol ids of the features being required (fns.c
+            // `require_nesting_list`); untraced, as on the Context before B9.
+            require_stack: _,
+            fringe_bitmaps,
+            message_log_need_newline: _,
+            noninteractive_need_newline: _,
+            message_buf_print: _,
+            input_mode_interrupt: _,
+            debugging_output_file: _,
+            mode_line_output: _,
+            gc_symbol_census: _,
+            visual_config: _,
+            native_menu_bar_refresh_fn: _,
+            print_state: _,
+        } = self;
+
+        if INCLUDE_INLINE_SLOTS {
+            visit(*cached_system_name);
+            visit(selected_global_map.value());
+            // `Vloads_in_progress`'s file names keep their interval plists,
+            // as `current_message`'s do (lread.c:237 is a GC-protected static).
+            for text in current_message
+                .iter()
+                .chain(loads_in_progress.iter())
+                .chain(
+                    last_redisplay_signature
+                        .iter()
+                        .flat_map(|signature| signature.current_message.iter()),
+                )
+            {
+                text.trace_roots_with(visit);
+            }
+            for call in pending_safe_funcalls {
+                visit(call.function);
+                for value in call.args.iter().copied() {
+                    visit(value);
+                }
+            }
+        }
+        group("gstring_shape_cache");
+        super::font_shape::trace_gstring_shape_cache(gstring_shape_cache, visit);
+        group("proc_timer");
+        processes.trace_roots_with(visit);
+        group("registers");
+        registers.trace_roots_with(visit);
+        group("bookmarks");
+        bookmarks.trace_roots_with(visit);
+        group("minibuffers");
+        minibuffers.trace_roots_with(visit);
+        group("abbrevs");
+        abbrevs.trace_roots_with(visit);
+        group("interactive");
+        interactive.trace_roots_with(visit);
+        group("xwidgets");
+        xwidgets.trace_roots_with(visit);
+        group("face_table");
+        face_table.trace_roots_with(visit);
+        group("threads");
+        threads.trace_roots_with(visit);
+        group("kmacro");
+        kmacro.trace_roots_with(visit);
+        group("rectangle");
+        rectangle.trace_roots_with(visit);
+        group("command_loop");
+        neovm_value::gc_trace::GcTrace::trace_roots_with(command_loop, visit);
+        native_menu_bar_dispatch.trace_roots_with(visit);
+        native_tool_bar_dispatch.trace_roots_with(visit);
+        group("modes");
+        modes.trace_roots_with(visit);
+        group("fringe_bitmaps");
+        fringe_bitmaps.trace_roots_with(visit);
     }
 }
 

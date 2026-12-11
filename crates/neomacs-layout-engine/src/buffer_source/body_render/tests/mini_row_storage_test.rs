@@ -13,7 +13,8 @@ use neovm_core::face::FaceTable;
 fn window_params() -> WindowParams {
     WindowParams {
         space_image_catalog: None,
-        resolve_images_sync: false,
+        platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
+        pending_sync_images: None,
         window_id: 1,
         buffer_id: 1,
         bounds: Rect::new(0.0, 8.0, 20.0, 1.0),
@@ -70,6 +71,7 @@ fn window_params() -> WindowParams {
         cursor_kind: neomacs_display_protocol::frame_glyphs::CursorKind::FilledBox,
         cursor_bar_width: neomacs_display_protocol::cursor::CursorBarWidth::TWO,
         x_stretch_cursor: false,
+        cursor_follow_glyph: false,
         cursor_color: 0x00ff_ffff,
         cursor_foreground: 0,
         cursor_effects: None,
@@ -84,6 +86,7 @@ fn window_params() -> WindowParams {
         fill_column_indicator_char: '|',
         fill_column_indicator_fg: 0,
         extra_line_spacing: 0.0,
+        overline_margin: crate::types::OverlineMargin::GNU_DEFAULT,
         selective_display: 0,
         escape_glyph_fg: 0,
         nobreak_char_display: crate::types::NobreakDisplayMode::Literal,

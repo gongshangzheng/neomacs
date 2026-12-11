@@ -930,7 +930,7 @@ pub(crate) struct DisplayRowRenderContext<'a, 'ids> {
     face_ids: &'ids mut FrameFaceAttempt,
     face_realizer: Option<&'a dyn Fn(&mut ResolvedFace)>,
     root_scope: StringSourceRootScope,
-    resolve_images_sync: bool,
+    pending_sync_images: Option<&'a crate::types::PendingSyncImageQueue>,
 }
 
 impl<'a, 'ids> DisplayRowRenderContext<'a, 'ids> {
@@ -942,8 +942,11 @@ impl<'a, 'ids> DisplayRowRenderContext<'a, 'ids> {
         self
     }
 
-    pub(crate) fn with_resolve_images_sync(mut self, enabled: bool) -> Self {
-        self.resolve_images_sync = enabled;
+    pub(crate) fn with_pending_sync_images(
+        mut self,
+        queue: Option<&'a crate::types::PendingSyncImageQueue>,
+    ) -> Self {
+        self.pending_sync_images = queue;
         self
     }
 
@@ -960,7 +963,7 @@ impl<'a, 'ids> DisplayRowRenderContext<'a, 'ids> {
             face_ids,
             face_realizer: None,
             root_scope,
-            resolve_images_sync: false,
+            pending_sync_images: None,
         }
     }
 
@@ -989,7 +992,7 @@ impl<'a, 'ids> DisplayRowRenderContext<'a, 'ids> {
             image_scale_environment,
         )
         .with_automatic_composition(self.automatic_composition)
-        .with_resolve_images_sync(self.resolve_images_sync)
+        .with_pending_sync_images(self.pending_sync_images)
     }
 
     fn face_ids(&mut self) -> &mut FrameFaceAttempt {
@@ -1001,6 +1004,7 @@ pub(crate) struct DisplayRowRenderer<'metrics> {
     font_metrics: &'metrics mut Option<FontMetricsService>,
     measurement_mode: DisplayRowMeasurementMode,
     content_kind: neovm_core::window::SnapshotContentKind,
+    overline_margin: crate::types::OverlineMargin,
 }
 
 pub(crate) struct DisplayRowRenderExecutor<'metrics, 'context, 'ids> {
@@ -1025,20 +1029,25 @@ impl<'metrics, 'context, 'ids> DisplayRowRenderExecutor<'metrics, 'context, 'ids
         self
     }
 
-    pub(crate) fn with_resolve_images_sync(mut self, enabled: bool) -> Self {
-        self.context = self.context.with_resolve_images_sync(enabled);
+    pub(crate) fn with_pending_sync_images(
+        mut self,
+        queue: Option<&'context crate::types::PendingSyncImageQueue>,
+    ) -> Self {
+        self.context = self.context.with_pending_sync_images(queue);
         self
     }
+
     pub(crate) fn new(
         font_metrics: &'metrics mut Option<FontMetricsService>,
         measurement_mode: DisplayRowMeasurementMode,
+        overline_margin: crate::types::OverlineMargin,
         face_resolver: &'context FaceResolver,
         display_host: Option<&'context dyn DisplayHost>,
         face_ids: &'ids mut FrameFaceAttempt,
         root_scope: StringSourceRootScope,
     ) -> Self {
         Self {
-            renderer: DisplayRowRenderer::new(font_metrics, measurement_mode),
+            renderer: DisplayRowRenderer::new(font_metrics, measurement_mode, overline_margin),
             context: DisplayRowRenderContext::new(
                 face_resolver,
                 display_host,
@@ -1079,11 +1088,13 @@ impl<'metrics> DisplayRowRenderer<'metrics> {
     pub(crate) fn new(
         font_metrics: &'metrics mut Option<FontMetricsService>,
         measurement_mode: DisplayRowMeasurementMode,
+        overline_margin: crate::types::OverlineMargin,
     ) -> Self {
         Self {
             font_metrics,
             measurement_mode,
             content_kind: neovm_core::window::SnapshotContentKind::FullPresentation,
+            overline_margin,
         }
     }
 
@@ -1260,7 +1271,8 @@ impl<'metrics> DisplayRowRenderer<'metrics> {
                     // resolution beside it (issue #556).
                     frame_foreground: context.face_resolver.default_face().fg,
                     frame_background: context.face_resolver.default_face().bg,
-                    resolve_images_sync: context.resolve_images_sync,
+                    platform_colors: context.face_resolver.platform_colors_arc(),
+                    pending_sync_images: context.pending_sync_images.cloned(),
                 });
         let mut row_layout = geometry.to_layout(
             role,
@@ -1307,7 +1319,13 @@ impl<'metrics> DisplayRowRenderer<'metrics> {
                 fallback_metrics,
                 image_scale_environment,
             );
-            state.next_resolved_item_into(source, params, context.face_ids(), &mut resolved);
+            state.next_resolved_item_into_with_font_metrics(
+                source,
+                params,
+                context.face_ids(),
+                &mut resolved,
+                face_realizer.font_metrics_service(),
+            );
             let item = resolved.take_item();
             for pending in resolved.drain_pending_faces() {
                 let (face_id, resolved) = pending.into_parts();
@@ -1388,6 +1406,10 @@ impl<'metrics> DisplayRowRenderer<'metrics> {
                 append_start_policy
             };
             let before_text_glyph = row.glyphs[GlyphArea::Text.index()].len();
+            let before_row_height = row.height_px;
+            let before_row_ascent = row.ascent_px;
+            let before_row_had_glyphs = row.glyphs.iter().any(|area| !area.is_empty())
+                || row.omitted_visible_extents.has_any();
             // Text continuations can grow an existing primitive without
             // appending one. Only primitive writes can establish an advance
             // with no corresponding materialized glyph at this boundary.
@@ -1405,6 +1427,7 @@ impl<'metrics> DisplayRowRenderer<'metrics> {
                         char_width,
                         crate::glyph_advance::GlyphAdvanceQuantization::PreserveLogicalPixels,
                         self.measurement_mode,
+                        self.overline_margin,
                     );
                     let mut row_writer =
                         DisplayRowProgressWriter::with_glyph_measurer_for_area_and_start_policy(
@@ -1430,6 +1453,7 @@ impl<'metrics> DisplayRowRenderer<'metrics> {
                         char_width,
                         crate::glyph_advance::GlyphAdvanceQuantization::PreserveLogicalPixels,
                         self.measurement_mode,
+                        self.overline_margin,
                     );
                     let mut row_writer = DisplayRowProgressWriter::
                         with_text_run_measurement_and_glyph_measurer_for_area_and_start_policy(
@@ -1450,6 +1474,18 @@ impl<'metrics> DisplayRowRenderer<'metrics> {
                     )
                 }
             };
+            if progress.status() == DisplayRowAppendStatus::Clipped
+                && progress.slots().is_empty()
+                && row.glyphs[GlyphArea::Text.index()].len() == before_text_glyph
+                && before_row_had_glyphs
+                && before_row_height > 0.0
+            {
+                // GNU `display_line` (`src/xdisp.c:26369-26374`): an element
+                // that does not fit on the current row must not enlarge that
+                // row's height or ascent.
+                row.height_px = before_row_height;
+                row.ascent_px = before_row_ascent;
+            }
             if may_advance_without_glyph
                 && row.glyphs[GlyphArea::Text.index()].len() == before_text_glyph
                 && progress.slots().is_empty()

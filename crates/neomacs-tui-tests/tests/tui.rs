@@ -26,6 +26,7 @@ mod extended_keysyms;
 mod fontset_family_only;
 mod frame_bar_parameters;
 mod frame_focus;
+mod hosted_parallel_opt_in;
 mod idle_timer_output;
 mod kill_emacs_shutdown;
 #[path = "minibuffer_quit_cleanup.rs"]
@@ -37,6 +38,10 @@ mod stalled_tls;
 mod tty_deferred_bar_resize_oracle;
 mod tty_emergency_escape;
 mod tty_window_resize_remainder_oracle;
+
+#[cfg(test)]
+#[path = "mode_line_buffer_default_oracle.rs"]
+mod mode_line_buffer_default_oracle;
 
 #[cfg(test)]
 #[path = "mode_line_min_width_boundary_oracle.rs"]
@@ -77,6 +82,8 @@ mod face_color_test;
 mod face_parity;
 #[path = "files_dired.rs"]
 mod files_dired;
+#[path = "force_start_point_clamp_oracle.rs"]
+mod force_start_point_clamp_oracle;
 #[path = "force_window_update.rs"]
 mod force_window_update;
 #[path = "frame_visibility.rs"]
@@ -259,6 +266,8 @@ mod issue_702_truncated_margin_parity;
 mod issue_860_display_table_newline_parity;
 #[path = "issue_937_dead_frame_oracle.rs"]
 mod issue_937_dead_frame_oracle;
+#[path = "issue_952_empty_display_vector_motion_oracle.rs"]
+mod issue_952_empty_display_vector_motion_oracle;
 
 #[path = "tab_stop_list_display_tui_oracle.rs"]
 mod tab_stop_list_display_tui_oracle;
@@ -268,3 +277,6 @@ mod continuation_window_start_oracle;
 
 #[path = "redisplay_swallow_events_oracle.rs"]
 mod redisplay_swallow_events_oracle;
+
+#[path = "issue_963_overlay_string_posn_tui_oracle.rs"]
+mod issue_963_overlay_string_posn_tui_oracle;

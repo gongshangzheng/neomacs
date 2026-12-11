@@ -117,6 +117,7 @@ fn install_mouse_help_echo_snapshot_with_value(eval: &mut Context, help: Value) 
                 start_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(1)),
                 end_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(3)),
                 end_source: Default::default(),
+                leading_skip: Default::default(),
                 fringe: Default::default(),
             }],
             ..crate::window::WindowDisplaySnapshot::default()
@@ -2360,12 +2361,7 @@ fn active_minibuffer_window_sync_keeps_live_buffer_point() {
         &mut buffers,
         frame_id,
     );
-    let (frames, mut buffers) = ev.frame_manager_read_and_buffer_view_mut();
-    crate::emacs_core::window_cmds::sync_selected_window_buffer_in_state(
-        frames,
-        &mut buffers,
-        frame_id,
-    );
+    crate::emacs_core::window_cmds::select_selected_window_buffer(&mut ev, frame_id);
 
     let window_point = ev
         .frame_manager()

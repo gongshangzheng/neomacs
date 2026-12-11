@@ -32,6 +32,25 @@ fn oracle_prop_bitmap_spec_p_checks_file_names_and_bitmap_sizes() {
 }
 
 #[test]
+fn oracle_prop_bitmap_spec_p_pins_the_int_max_bound_on_width() {
+    return_if_neovm_enable_oracle_proptest_not_set!();
+
+    // `RANGED_FIXNUMP (1, width, INT_MAX)`: a 2^28-byte DATA holds one row of
+    // INT_MAX columns ((2^31 - 1 + 7) / 8 bytes) and of 2^31 columns (2^28
+    // bytes), so only the range check rejects a fixnum just above INT_MAX.
+    let form = r#"(let ((data (make-string (ash 1 28) ?a)))
+      (list (bitmap-spec-p (list #x7fffffff 1 data))
+            (bitmap-spec-p (list #x80000000 1 data))
+            (bitmap-spec-p (list #xffffffff 1 data))))"#;
+    let expect = expect_test::expect![[r#""OK (t nil nil)""#]];
+    // DATA alone is 256 MiB, so GNU signals `memory-full' under the shared
+    // 500 MiB address-space cap; 1 GiB leaves room for its heap and mappings.
+    crate::common::assert_oracle_parity_expect_with_oracle_address_space_floor_mb(
+        form, expect, 1024,
+    );
+}
+
+#[test]
 fn oracle_prop_set_face_attribute_rejects_invalid_stipple() {
     return_if_neovm_enable_oracle_proptest_not_set!();
 
@@ -93,6 +112,33 @@ fn oracle_prop_inline_face_plist_ignores_invalid_stipple() {
               (list (aref v 11) (aref v 5)))))"#;
     let expect = expect_test::expect![[
         r#""OK (unspecified unspecified \"gray3\" (8 2 \"ab\") (8 2 \"ab\" extra) (8 2 \"ab\" . 7) unspecified unspecified nil unspecified (unspecified bold))""#
+    ]];
+    crate::common::assert_oracle_parity_expect(form, expect);
+}
+
+#[test]
+fn oracle_face_fontset_attribute_tty_and_inline_plist() {
+    // GNU `Finternal_set_lisp_face_attribute` QCfontset arm (src/xfaces.c:3698-3715),
+    // `realize_default_face` TTY branch (src/xfaces.c:6045-6046), and
+    // `merge_face_ref` anonymous plist (src/xfaces.c:2804-2995).
+    let form = r#"(progn
+      (make-face 'fs-oracle-face)
+      (list
+       (face-attribute 'default :fontset)
+       (face-attribute 'fs-oracle-face :fontset)
+       (progn
+         (internal-set-lisp-face-attribute 'fs-oracle-face :fontset "no-such" (selected-frame))
+         (face-attribute 'fs-oracle-face :fontset))
+       (condition-case e (set-face-attribute 'fs-oracle-face nil :fontset "no-such") (error e))
+       (condition-case e (set-face-attribute 'fs-oracle-face t :fontset "fontset-default") (error e))
+       (condition-case e (set-face-attribute 'fs-oracle-face t :fontset nil) (error e))
+       (condition-case e (set-face-attribute 'fs-oracle-face t :fontset 'unspecified) (error e))
+       (progn
+         (set-face-attribute 'fs-oracle-face t :fontset 'reset)
+         (face-attribute 'fs-oracle-face :fontset t))
+       (aref (face-attributes-as-vector '(:fontset "fontset-default")) 17)))"#;
+    let expect = expect_test::expect![[
+        r#""OK (nil unspecified unspecified (error \"Window system is not in use or not initialized\") (error \"Window system is not in use or not initialized\") (error \"Window system is not in use or not initialized\") (error \"Window system is not in use or not initialized\") reset unspecified)""#
     ]];
     crate::common::assert_oracle_parity_expect(form, expect);
 }

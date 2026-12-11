@@ -145,7 +145,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use neomacs_display_protocol::{SelectionOwner, VideoId, VisualConfig, WebViewId};
+use neomacs_display_protocol::{SelectionOwner, SelectionValue, VideoId, VisualConfig, WebViewId};
 #[cfg(not(feature = "neo-term"))]
 use neomacs_display_runtime::render_thread::run_render_loop_current_thread;
 #[cfg(feature = "neo-term")]
@@ -311,6 +311,9 @@ pub(crate) struct StartupOptions {
     rows_query_admission: neomacs_layout_engine::RowsQueryAdmission,
     frontend: FrontendKind,
     forwarded_args: Vec<String>,
+    /// Last explicit `-d` / `--display` / `-display` argument for GUI startup
+    /// (GNU `emacs.c:2092-2120`), cleared when `frontend == FrontendKind::Tty`.
+    explicit_display: Option<String>,
     terminal_device: Option<String>,
     noninteractive: bool,
     daemon: Option<daemon::Options>,
@@ -432,6 +435,12 @@ fn finish_gui_connection(
             .map_err(|error| format!("failed to observe desktop fonts: {error}"))?;
     #[cfg(target_os = "linux")]
     identity.observe_font_render_options(font_observer.initial_raster_options().desktop_options());
+    #[cfg(target_os = "macos")]
+    if let Some(width) =
+        neomacs_display_runtime::font_defaults::native_scroll_bar_default_width_px()
+    {
+        identity.observe_default_scroll_bar_width_px(width);
+    }
     // Native Wayland consumes logical text DPI from the same settings owner
     // that discovered the desktop fonts. Backing scale remains frame-local.
     let observation = match (host.observation(), font_observer.initial_text_dpi()) {
@@ -627,6 +636,7 @@ fn parse_startup_options(args: impl IntoIterator<Item = String>) -> Result<Start
         .unwrap_or_else(|| "neomacs".to_string());
     let mut forwarded_args = vec![program];
     let mut frontend = FrontendKind::Gui;
+    let mut explicit_display = None;
     let mut terminal_device = None;
     let mut noninteractive = false;
     let mut script_rewritten = false;
@@ -886,13 +896,14 @@ fn parse_startup_options(args: impl IntoIterator<Item = String>) -> Result<Start
             ArgMatch::Bare => unreachable!(),
         }
 
-        // -d / --display / -display (GNU emacs.c:2097-2099 — peek + roll
-        // back). Our window backend uses winit which reads `DISPLAY` from
-        // the environment, so we don't need to act on the value, but we
-        // still consume it from argv structurally and re-forward it so
-        // Lisp's `command-line-1` sees it where GNU does.
+        // -d / --display / -display (GNU emacs.c:2092-2120 — last one wins).
+        // Record the value for native GUI startup (selecting X11 vs Wayland
+        // and applying the target display before winit opens) and re-forward
+        // it so Lisp's `command-line-1` / `x-handle-display` observes it where
+        // GNU does.
         match argmatch(&parsed, &mut idx, "-d", Some("--display"), 3, true) {
             ArgMatch::Value(value) => {
+                explicit_display = Some(value.clone());
                 forwarded_args.push("-d".to_string());
                 forwarded_args.push(value);
                 continue;
@@ -907,6 +918,7 @@ fn parse_startup_options(args: impl IntoIterator<Item = String>) -> Result<Start
         // for this row. Use a None lstr to match.
         match argmatch(&parsed, &mut idx, "-display", None, 0, true) {
             ArgMatch::Value(value) => {
+                explicit_display = Some(value.clone());
                 forwarded_args.push("-display".to_string());
                 forwarded_args.push(value);
                 continue;
@@ -948,6 +960,7 @@ fn parse_startup_options(args: impl IntoIterator<Item = String>) -> Result<Start
         frontend = FrontendKind::Tty;
     }
     if frontend == FrontendKind::Tty {
+        explicit_display = None;
         // A TTY/batch session never opens the X display: GNU -batch/-nw do
         // not, and native display observation belongs to the GUI runtime.
         let mut tty_args = Vec::with_capacity(forwarded_args.len());
@@ -997,6 +1010,7 @@ fn parse_startup_options(args: impl IntoIterator<Item = String>) -> Result<Start
         rows_query_admission,
         frontend,
         forwarded_args,
+        explicit_display,
         terminal_device,
         noninteractive,
         daemon,
@@ -1067,82 +1081,91 @@ impl BootstrapDisplayConfig {
     }
 }
 
-fn startup_dimensions(
-    frontend: FrontendKind,
+/// Authoritative initial window sizing for GUI frames, always routing
+/// through the graphical connection's `GraphicalDisplayIdentity` so the
+/// requested width agrees with `frame_config_scroll_bar_width`.
+fn startup_dimensions_for_gui(
     frame_metrics: BootstrapFrameMetrics,
-    noninteractive: bool,
-    daemon: bool,
+    display: &neomacs_display_protocol::GraphicalDisplayIdentity,
 ) -> (u32, u32) {
-    match frontend {
-        FrontendKind::Gui => {
-            // GNU gui_figure_window_size (frame.c) seeds the first GUI frame from
-            // an 80x36 text grid, then adds the scroll bar, fringes, menu bar and
-            // tool bar *outside* that text area. The window we request here is later
-            // divided into chrome + text, so we must reserve BOTH the side and top
-            // chrome up front — otherwise the scroll bar/fringes eat into the columns
-            // (frame 78 wide) and the menu/tool bars eat into the lines (frame 33).
-            //
-            // The text grid is 36 lines, minibuffer included: frame.c
-            // gui_figure_window_size seeds `text_height = 36 * FRAME_LINE_HEIGHT`,
-            // and FRAME_TEXT_HEIGHT covers the root and minibuffer windows. The
-            // pinned 31.1 oracle under the GUI test harness reports
-            // frame-text-height 612 at a 17 px line (root 595 + minibuffer 17)
-            // and frame-height 36, on X11. An earlier 35 here matched a 31.0.90
-            // run on a live desktop, whose window manager can trim the frame.
-            let cols = 80u32;
-            let text_rows = 36u32;
-            // Side chrome the layout reserves outside the text columns: the
-            // default vertical scroll bar plus the two 8px fringes.  GNU's
-            // gui_figure_window_size adds FRAME_SCROLL_BAR_AREA_WIDTH, the
-            // toolkit default (16 px, src/xfns.c:2393-2438), not a character
-            // cell; sharing the layout's constant keeps the requested window
-            // and the text area the layout reserves in agreement.  Reserving
-            // one cell here made the first frame come up one column short
-            // whenever the font's cell was not 16 pixels (13 px DejaVu Sans
-            // Mono: 1069 requested, 79 columns realized).
-            const DEFAULT_FRINGE_PX: f32 = 8.0;
-            let side_chrome = neovm_core::window::GUI_SCROLL_BAR_DEFAULT_WIDTH_PX as f32
-                + 2.0 * DEFAULT_FRINGE_PX;
-            // Top chrome reserved above the text lines for a default GUI frame: a
-            // one-line menu bar (char_height) plus the icon-height tool bar. Both
-            // default on under -Q; if a user disables either this slightly
-            // over-reserves — the same default-configuration assumption the side
-            // chrome makes for the scroll bar. The tool-bar height mirrors GNU's
-            // image + margin + relief model (window::default_gui_tool_bar_line_height).
-            let menu_bar = frame_metrics.char_height;
-            let tool_bar =
-                neovm_core::window::default_gui_tool_bar_line_height(frame_metrics.font_pixel_size)
-                    as f32;
-            let top_chrome = menu_bar + tool_bar;
-            let width = (cols as f32 * frame_metrics.char_width + side_chrome).round() as u32;
-            let height = (text_rows as f32 * frame_metrics.char_height + top_chrome).round() as u32;
-            (width.max(200), height.max(100))
-        }
-        FrontendKind::Tty => {
-            // GNU `make_frame` seeds the initial non-window frame with total
-            // size 80x25. A daemon never reaches `init_tty`
-            // (`dispnew.c:7222-7237`), so it uses that seed too.
-            if !tty_init::initial_tty_fatal_checks_apply(noninteractive, daemon) {
-                return (80, 25);
-            }
-            // TTY frames use 1x1 character cells (GNU Emacs frame.c:1184-1185),
-            // so frame dimensions are in character cells, not pixels.
-            // GNU `init_tty` (term.c:4805-4814) replaces an ioctl side `<= 0`
-            // with termcap `co`/`li`, and `vfatal`s below 3×3. The initial
-            // terminal is the fatal call (dispnew.c:7348). `make-terminal-frame`
-            // does not use this size. The same call opens `/dev/tty` first
-            // and fatals if that open fails (term.c:4464-4470).
-            if let Some(diagnostic) = tty_init::initial_tty_open_failure() {
-                eprintln!("emacs: {diagnostic}");
-                std::process::exit(1);
-            }
-            match tty_init::initial_tty_startup_cells() {
-                Ok(cells) => cells,
-                Err(error) => {
-                    eprintln!("emacs: {error}");
-                    std::process::exit(1);
-                }
-            }
+    let scroll_bar_width_px = display
+        .default_scroll_bar_width_px()
+        .unwrap_or(neovm_core::window::GUI_SCROLL_BAR_DEFAULT_WIDTH_PX);
+    // GNU gui_figure_window_size (frame.c) seeds the first GUI frame from
+    // an 80x36 text grid, then adds the scroll bar, fringes, menu bar and
+    // tool bar *outside* that text area. The window we request here is later
+    // divided into chrome + text, so we must reserve BOTH the side and top
+    // chrome up front — otherwise the scroll bar/fringes eat into the columns
+    // (frame 78 wide) and the menu/tool bars eat into the lines (frame 33).
+    //
+    // The text grid is 36 lines, minibuffer included: frame.c
+    // gui_figure_window_size seeds `text_height = 36 * FRAME_LINE_HEIGHT`,
+    // and FRAME_TEXT_HEIGHT covers the root and minibuffer windows. The
+    // pinned 31.1 oracle under the GUI test harness reports
+    // frame-text-height 612 at a 17 px line (root 595 + minibuffer 17)
+    // and frame-height 36, on X11. An earlier 35 here matched a 31.0.90
+    // run on a live desktop, whose window manager can trim the frame.
+    let cols = 80u32;
+    let text_rows = 36u32;
+    // Side chrome the layout reserves outside the text columns: the
+    // default vertical scroll bar plus the two 8px fringes plus the two
+    // internal borders. GNU's gui_figure_window_size adds
+    // FRAME_SCROLL_BAR_AREA_WIDTH, the toolkit default (16 px on GTK3,
+    // `[NSScroller scrollerWidthForControlSize:scrollerStyle:]` on Cocoa),
+    // not a character cell; sharing the display's default keeps the
+    // requested window and the text area the layout reserves in agreement.
+    const DEFAULT_FRINGE_PX: f32 = 8.0;
+    let border = 2.0 * neovm_core::window::GUI_DEFAULT_INTERNAL_BORDER_WIDTH as f32;
+    let side_chrome = scroll_bar_width_px as f32 + 2.0 * DEFAULT_FRINGE_PX + border;
+    // Top chrome reserved above the text lines for a default GUI frame.
+    // On macOS, the menu bar lives in the global screen menu bar
+    // (`[NSApp setMainMenu:]`) and the tool bar lives in the window's external
+    // `NSToolbar` (GNU Emacs 31.1 `src/nsfns.m:599-623, 723-771, 3604-3607`),
+    // so neither reserves client-view height inside the initial frame; only
+    // the top/bottom internal borders do. Elsewhere, reserve a one-line menu
+    // bar (`char_height`) plus the icon-height tool bar plus the top/bottom
+    // internal borders. Both bars default on under `-Q`; if a user disables
+    // either this slightly over-reserves — the same default-configuration
+    // assumption the side chrome makes for the scroll bar. The tool-bar height
+    // mirrors GNU's image + margin + relief model
+    // (`window::default_gui_tool_bar_line_height`).
+    let top_chrome = if cfg!(target_os = "macos") {
+        border
+    } else {
+        let menu_bar = frame_metrics.char_height;
+        let tool_bar =
+            neovm_core::window::default_gui_tool_bar_line_height(frame_metrics.font_pixel_size)
+                as f32;
+        menu_bar + tool_bar + border
+    };
+    let width = (cols as f32 * frame_metrics.char_width + side_chrome).round() as u32;
+    let height = (text_rows as f32 * frame_metrics.char_height + top_chrome).round() as u32;
+    (width.max(200), height.max(100))
+}
+
+fn startup_dimensions_for_tty(noninteractive: bool, daemon: bool) -> (u32, u32) {
+    // GNU `make_frame` seeds the initial non-window frame with total
+    // size 80x25. A daemon never reaches `init_tty`
+    // (`dispnew.c:7222-7237`), so it uses that seed too.
+    if !tty_init::initial_tty_fatal_checks_apply(noninteractive, daemon) {
+        return (80, 25);
+    }
+    // TTY frames use 1x1 character cells (GNU Emacs frame.c:1184-1185),
+    // so frame dimensions are in character cells, not pixels.
+    // GNU `init_tty` (term.c:4805-4814) replaces an ioctl side `<= 0`
+    // with termcap `co`/`li`, and `vfatal`s below 3×3. The initial
+    // terminal is the fatal call (dispnew.c:7348). `make-terminal-frame`
+    // does not use this size. The same call opens `/dev/tty` first
+    // and fatals if that open fails (term.c:4464-4470).
+    if let Some(diagnostic) = tty_init::initial_tty_open_failure() {
+        eprintln!("emacs: {diagnostic}");
+        std::process::exit(1);
+    }
+    match tty_init::initial_tty_startup_cells() {
+        Ok(cells) => cells,
+        Err(error) => {
+            eprintln!("emacs: {error}");
+            std::process::exit(1);
         }
     }
 }
@@ -1308,6 +1331,9 @@ fn font_entity_query(
         .and_then(neomacs_layout_engine::font_backend::FontFamilyName::new);
     let mut query = neomacs_layout_engine::font::resolver::FontEntityQuery::new(family)
         .with_selection(request.selection);
+    if let Some(driver) = request.driver {
+        query = query.with_driver(driver);
+    }
     if let Some(registry) = request.registry.as_ref().and_then(LispString::as_utf8_str) {
         query = query.with_registry(registry);
     }
@@ -1362,10 +1388,12 @@ fn core_font_entity_metadata_match(
     identity: &neomacs_display_protocol::font::ResolvedFontIdentity,
     metadata: &neomacs_layout_engine::font_backend::PlatformFontMetadata,
     registry: Option<&str>,
+    driver: Option<neovm_core::emacs_core::intern::SymId>,
     coverage_handle: Option<FontEntityHandle>,
 ) -> ResolvedFontSpecMatch {
     ResolvedFontSpecMatch {
         coverage_handle,
+        driver,
         family: LispString::from_utf8(&metadata.family),
         foundry: metadata.foundry.as_deref().map(LispString::from_utf8),
         registry: registry.map(LispString::from_utf8),
@@ -1389,6 +1417,7 @@ fn core_font_entity_match(
         &entity.matched.identity,
         &entity.matched.metadata,
         entity.registry.as_deref(),
+        entity.driver,
         catalog.intern(entity.matched.clone()),
     )
 }
@@ -1403,9 +1432,9 @@ fn core_listed_font_entity_preview(
             &entity.candidate.identity,
             &entity.candidate.metadata,
             entity.registry.as_deref(),
+            entity.driver,
             None,
         ),
-        driver: entity.driver,
         pixel_size: match size {
             PlatformFontSize::Scalable => Some(0),
             PlatformFontSize::Fixed { device_ppem_26_6 } => Some(device_ppem_26_6 >> 6),
@@ -1449,7 +1478,6 @@ fn core_visit_listed_font_entities(
             &mut |entity| {
                 let size = entity.matched.metadata.size;
                 result.push(neovm_core::emacs_core::eval::ListedFontEntity {
-                    driver: entity.driver,
                     pixel_size: match size {
                         PlatformFontSize::Scalable => Some(0),
                         PlatformFontSize::Fixed { device_ppem_26_6 } => Some(device_ppem_26_6 >> 6),
@@ -2031,15 +2059,15 @@ impl DisplayHost for PrimaryWindowDisplayHost {
             let error = startup_frame::StartupFrameError::NoUsableFont.to_string();
             return Err(error);
         };
-        let (width, height) = startup_dimensions(FrontendKind::Gui, font.metrics(), false, false);
+        let BootstrapDisplayKind::Gui { identity, .. } = &startup.display.kind else {
+            return Err("initial GUI frame requires a graphical connection".into());
+        };
+        let (width, height) = startup_dimensions_for_gui(font.metrics(), identity);
         let selected = font.into_selected();
         let height_tenths = startup
             .display
             .font_sizing()
             .face_height_tenths_for_layout_pixels(selected.metrics.pixel_size.max(1));
-        let BootstrapDisplayKind::Gui { identity, .. } = &startup.display.kind else {
-            return Err("initial GUI frame requires a graphical connection".into());
-        };
         Ok(Some(
             neovm_core::emacs_core::display_host::InitialGuiFrameDefaults {
                 display: identity.clone(),
@@ -2263,6 +2291,14 @@ impl DisplayHost for PrimaryWindowDisplayHost {
         self.resources.query(query)
     }
 
+    fn platform_logical_colors(&self) -> Vec<(String, (u8, u8, u8))> {
+        self.resources.platform_logical_colors()
+    }
+
+    fn ns_color_list_entries(&self) -> Vec<neomacs_display_protocol::NsColorEntry> {
+        self.resources.ns_color_list_entries()
+    }
+
     fn update_system_fonts(&mut self, fonts: neovm_core::emacs_core::display_host::SystemFonts) {
         self.system_fonts = fonts;
     }
@@ -2309,7 +2345,7 @@ impl DisplayHost for PrimaryWindowDisplayHost {
         )
     }
 
-    fn clipboard_text(&mut self) -> Result<Option<String>, String> {
+    fn clipboard_text(&mut self) -> Result<Option<SelectionValue>, String> {
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         self.await_clipboard_reply(
             ClipboardCommand::GetText {
@@ -2336,7 +2372,7 @@ impl DisplayHost for PrimaryWindowDisplayHost {
         )
     }
 
-    fn primary_selection_text(&mut self) -> Result<Option<String>, String> {
+    fn primary_selection_text(&mut self) -> Result<Option<SelectionValue>, String> {
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         self.await_clipboard_reply(
             ClipboardCommand::GetText {
@@ -2943,6 +2979,7 @@ impl DisplayHost for PrimaryWindowDisplayHost {
                     query.realized_face_epoch,
                 )
                 .with_foundry(requested_foundry)
+                .with_fontset_name(query.fontset.as_deref())
                 .with_slant(requested_slant)
                 .with_width(requested_width),
             );
@@ -3076,7 +3113,7 @@ impl DisplayHost for PrimaryWindowDisplayHost {
         };
         let constraints =
             |query: &neovm_core::emacs_core::eval::FontSpecListQuery| FontEntityListConstraints {
-                driver: query.driver,
+                driver: query.specification.driver,
                 foundry: query
                     .foundry
                     .as_ref()
@@ -3237,18 +3274,7 @@ impl DisplayHost for PrimaryWindowDisplayHost {
     }
 
     fn font_open_point_pixels(&mut self, points: f64) -> Result<Option<i64>, String> {
-        // GNU Fopen_font: POINT_TO_PIXEL (round-half-up, then C truncation
-        // toward zero) with the frame's integer resolution.  The zero -> 120
-        // rule is applied by the caller after this conversion.
-        if !points.is_finite() {
-            return Ok(None);
-        }
-        let dpi = f64::from(self.font_sizing.layout_dpi().trunc());
-        let pixels = (points * dpi / 72.0 + 0.5).trunc();
-        if !pixels.is_finite() || pixels < i64::MIN as f64 || pixels > i64::MAX as f64 {
-            return Ok(None);
-        }
-        Ok(Some(pixels as i64))
+        Ok(self.font_sizing.open_font_point_pixels(points))
     }
 
     fn probe_font_entity_metrics(
@@ -5199,7 +5225,7 @@ fn maybe_prepopulate_aot(_mode: RuntimeMode, _evaluator: &Context) {}
 /// `kill-emacs` unwinds `recursive_edit` back to here, so no kill-emacs-hook wiring
 /// is needed. Emit-side only: it WRITES `.so`s; the load path is unchanged.
 #[cfg(feature = "jit")]
-fn maybe_drain_aot_pgo(mode: RuntimeMode, evaluator: &Context) {
+fn maybe_drain_aot_pgo(mode: RuntimeMode, evaluator: &mut Context) {
     if mode != RuntimeMode::FinalRun {
         return;
     }
@@ -5213,7 +5239,7 @@ fn maybe_drain_aot_pgo(mode: RuntimeMode, evaluator: &Context) {
 
 /// No-op when the `jit` feature is off (no AOT producer compiled in).
 #[cfg(not(feature = "jit"))]
-fn maybe_drain_aot_pgo(_mode: RuntimeMode, _evaluator: &Context) {}
+fn maybe_drain_aot_pgo(_mode: RuntimeMode, _evaluator: &mut Context) {}
 
 /// Snapshot the JIT counters right before the outer command loop, so the
 /// exit report can print what the session did apart from startup. No-op
@@ -5624,7 +5650,7 @@ fn run_gui_evaluator_worker(
     // (Context still alive on this eval thread; runs BEFORE the shutdown-request
     // early return so it fires on kill-emacs too). No-op unless NEOVM_AOT_PGO set.
     if startup.daemon.is_none() {
-        maybe_drain_aot_pgo(mode, &evaluator);
+        maybe_drain_aot_pgo(mode, &mut evaluator);
     }
 
     if let Some(request) = evaluator.shutdown_request() {
@@ -5979,6 +6005,31 @@ pub unsafe fn run(mode: RuntimeMode) {
         unsafe { neomacs_webview::configure_before_threads() };
     }
 
+    // Apply an explicit CLI `-d`/`--display` target before any background
+    // threads spawn (`text_huge_pages`, tracing) so winit's `XOpenDisplay(NULL)`
+    // / Wayland socket lookup and X11 DPI/geometry helpers see the requested
+    // display.
+    #[cfg(target_os = "linux")]
+    let explicit_display_request =
+        if mode == RuntimeMode::FinalRun && startup.frontend == FrontendKind::Gui {
+            // SAFETY: `run`'s caller guarantees the process is single-threaded,
+            // and no threads or forks have occurred in `run` yet.
+            unsafe {
+                neomacs_display_runtime::display_identity::apply_explicit_display_before_threads(
+                    startup.explicit_display.as_deref(),
+                )
+            }
+        } else {
+            None
+        };
+    #[cfg(not(target_os = "linux"))]
+    let explicit_display_request: Option<
+        neomacs_display_runtime::display_identity::ExplicitDisplayRequest,
+    > = {
+        let _ = &startup.explicit_display;
+        None
+    };
+
     // Fork before tracing, display, evaluator, or worker threads exist. The
     // original invocation exits only when Lisp calls daemon-initialized.
     // SAFETY: `run`'s caller guarantees the process is single-threaded, and no
@@ -6070,7 +6121,10 @@ pub unsafe fn run(mode: RuntimeMode) {
     let gui_connection = if startup.frontend == FrontendKind::Gui {
         let system_name = graphical_system_name();
         Some(
-            match neomacs_display_runtime::render_thread::open_gui_connection_host(&system_name) {
+            match neomacs_display_runtime::render_thread::open_gui_connection_host_with_display(
+                &system_name,
+                explicit_display_request.as_ref(),
+            ) {
                 Ok(host) => match finish_gui_connection(interactivity, &host) {
                     Ok(setup) => (host, setup),
                     Err(error) => {
@@ -6145,13 +6199,8 @@ pub unsafe fn run(mode: RuntimeMode) {
     let interactivity =
         Interactivity::from_noninteractive(startup.noninteractive || startup.daemon.is_some());
     let bootstrap_display = bootstrap_tty_display_config(interactivity);
-    let frame_metrics = BootstrapFrameMetrics::TTY;
-    let (width, height) = startup_dimensions(
-        startup.frontend,
-        frame_metrics,
-        startup.noninteractive,
-        startup.daemon.is_some(),
-    );
+    let (width, height) =
+        startup_dimensions_for_tty(startup.noninteractive, startup.daemon.is_some());
 
     // 2. Initialize the evaluator from the canonical bootstrap surface.
     //    GNU loads the dumped bootstrap image here, then lets the outer
@@ -6440,7 +6489,7 @@ pub unsafe fn run(mode: RuntimeMode) {
     // Optional persistence invokes an unbounded external compiler. Daemon
     // shutdown must reach required TTY/process cleanup without waiting for it.
     if startup.daemon.is_none() {
-        maybe_drain_aot_pgo(mode, &evaluator);
+        maybe_drain_aot_pgo(mode, &mut evaluator);
     }
 
     let mut exit_code = 0;
@@ -6632,8 +6681,7 @@ mod batch_zygote_arg_tests {
 pub(crate) fn bootstrap_tty_batch_evaluator(evaluator: &mut Context) {
     let interactivity = Interactivity::from_noninteractive(true);
     let bootstrap_display = bootstrap_tty_display_config(interactivity);
-    let frame_metrics = BootstrapFrameMetrics::TTY;
-    let (width, height) = startup_dimensions(FrontendKind::Tty, frame_metrics, true, false);
+    let (width, height) = startup_dimensions_for_tty(true, false);
 
     evaluator.setup_thread_locals();
     reset_terminal_host();
@@ -6776,7 +6824,7 @@ fn run_tty_batch_evaluator_inner(
     });
     log_clean_process_exit(process_started_at, process_args);
     maybe_report_jit_stats(&evaluator);
-    maybe_drain_aot_pgo(mode, &evaluator);
+    maybe_drain_aot_pgo(mode, &mut evaluator);
 
     let mut exit_code = 0;
     if let Some(request) = evaluator.shutdown_request() {
@@ -7031,19 +7079,6 @@ fn bootstrap_frame_metrics_for_font_sizing(font_sizing: FontSizing) -> Bootstrap
     }
 }
 
-#[cfg(test)]
-fn bootstrap_frame_metrics_for_frontend(frontend: FrontendKind) -> BootstrapFrameMetrics {
-    if frontend == FrontendKind::Tty {
-        BootstrapFrameMetrics {
-            char_width: 1.0,
-            char_height: 1.0,
-            font_pixel_size: 16.0,
-        }
-    } else {
-        bootstrap_frame_metrics()
-    }
-}
-
 fn bootstrap_buffers(
     eval: &mut Context,
     width: u32,
@@ -7087,7 +7122,10 @@ fn bootstrap_buffers_with_font(
         .widen_and_goto_end(scratch_id);
 
     // Set *scratch* as the current buffer
-    eval.buffer_manager_view_mut().set_current(scratch_id);
+    let _ = eval.select_current_buffer(
+        scratch_id,
+        neovm_core::emacs_core::eval::BufferRecording::Recorded,
+    );
 
     let mini_id = find_or_create_buffer(eval, " *Minibuf-0*");
     let _ = eval
@@ -7906,7 +7944,7 @@ fn maybe_install_startup_phase_trace(eval: &mut Context) {
 }
 
 fn ensure_dir_string(path: &Path) -> String {
-    let mut dir = path.to_string_lossy().to_string();
+    let mut dir = neovm_core::emacs_core::fileio::host_path_to_lisp_file_name_string(path);
     if !dir.ends_with('/') {
         dir.push('/');
     }

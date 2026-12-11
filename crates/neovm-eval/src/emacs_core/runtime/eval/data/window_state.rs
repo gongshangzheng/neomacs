@@ -1429,6 +1429,124 @@ pub struct DisplayPointSnapshot {
     pub col: i64,
 }
 
+/// Why `start_buffer_pos` precedes the first drawn glyph on a row, when a
+/// leading source range produced no glyph.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DisplayRowLeadingSkip {
+    /// Row starts at its first drawn glyph (no leading hscroll or invisible skip).
+    #[default]
+    None,
+    /// Horizontal scroll clipped characters off the left edge.
+    /// `position_hidden_by_hscroll` returns `true` and `point_for_buffer_pos`
+    /// returns `None` so callers re-walk for the left-of-text-area coordinate.
+    Hscroll,
+    /// Leading characters produced no text-area glyph without horizontal scroll
+    /// (invisibility, empty display-table vector `[]`, or `zero-width`
+    /// glyphless character). GNU `display_line` keeps `row->start` at the
+    /// skipped prefix (`src/xdisp.c:25875`), and `pos_visible_p`
+    /// (`src/xdisp.c:1808-1813`) overshoots it to the first visible glyph on
+    /// the row.
+    Invisible,
+}
+
+/// Result of the display `(when FORM . SPEC)` walk for a published snapshot.
+///
+/// Motion and position queries use this 3-state record to decide whether bare
+/// point movement can reuse retained rows without re-evaluating point-dependent
+/// `when` forms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SnapshotDisplayWhenStatus {
+    /// Snapshot was not produced by a settled `display_when` walk (for example,
+    /// synthetic test snapshots or structural/fallback walks). Callers may only
+    /// allow point-ignoring reuse if a conservative buffer source scan proves no
+    /// property, overlay string, variable, or alias can supply `(when ...)`.
+    #[default]
+    NotWalked,
+    /// The display walk settled `DisplayWhenRecord::NoSites`: no `(when ...)`
+    /// display spec was reached anywhere in the walked window.
+    NoSites,
+    /// The display walk saw at least one `(when ...)` site (`Known`) or
+    /// remained unsettled (`Unknown`). Point-ignoring reuse is ALWAYS denied; a
+    /// buffer property-name scan MUST NOT override this state.
+    HasSitesOrUnknown,
+}
+
+impl SnapshotDisplayWhenStatus {
+    /// Combine provenance when splicing rows from multiple snapshots into a
+    /// carried viewport snapshot: `NoSites` holds only when every contributing
+    /// snapshot settled `NoSites`.
+    #[inline]
+    pub const fn combine_for_splice(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::HasSitesOrUnknown, _) | (_, Self::HasSitesOrUnknown) => Self::HasSitesOrUnknown,
+            (Self::NoSites, Self::NoSites) => Self::NoSites,
+            _ => Self::NotWalked,
+        }
+    }
+}
+
+/// Lock-free per-snapshot memo for whether every character in the snapshot's
+/// covered buffer span carries a non-nil `fontified` text property.
+///
+/// Only read/written when `layout_freshness` is `Some` and matched `current`
+/// (which pins `props_modified_tick`, `chars_modified_tick`, `accessible_chars`,
+/// `total_chars`, and `buffer.id`). Cloning resets to uncomputed so spliced or
+/// mutated copies never inherit a stale result, and `PartialEq` ignores it.
+#[doc(hidden)]
+pub struct SnapshotFontifiedMemo(std::sync::atomic::AtomicU8);
+
+impl SnapshotFontifiedMemo {
+    const UNCOMPUTED: u8 = 0;
+    const FULLY_FONTIFIED: u8 = 1;
+    const HAS_UNFONTIFIED: u8 = 2;
+
+    #[inline]
+    pub const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU8::new(Self::UNCOMPUTED))
+    }
+
+    #[inline]
+    pub fn get(&self) -> Option<bool> {
+        match self.0.load(std::sync::atomic::Ordering::Acquire) {
+            Self::FULLY_FONTIFIED => Some(true),
+            Self::HAS_UNFONTIFIED => Some(false),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn set(&self, fully_fontified: bool) {
+        self.0.store(
+            if fully_fontified {
+                Self::FULLY_FONTIFIED
+            } else {
+                Self::HAS_UNFONTIFIED
+            },
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+}
+
+impl Default for SnapshotFontifiedMemo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for SnapshotFontifiedMemo {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for SnapshotFontifiedMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SnapshotFontifiedMemo")
+            .field(&self.get())
+            .finish()
+    }
+}
+
 /// Per-row metrics from the last redisplay of a window.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DisplayRowSnapshot {
@@ -1462,6 +1580,9 @@ pub struct DisplayRowSnapshot {
     /// Whether the row ended in buffer text or in pushed display text. A
     /// newline or wrap in a display string does not consume its buffer anchor.
     pub end_source: DisplayRowEndSource,
+    /// Why `start_buffer_pos` precedes the first drawn glyph on this row,
+    /// if a leading source range produced no glyph.
+    pub leading_skip: DisplayRowLeadingSkip,
     /// Fringe bitmaps redisplay laid out on this row.
     pub fringe: RowFringeBitmaps,
 }
@@ -3478,6 +3599,28 @@ pub struct WindowDisplaySnapshot {
     /// cannot leave query-visible layout stale. `None` is reserved for
     /// synthetic test fixtures that intentionally install trusted rows.
     pub layout_freshness: Option<WindowDisplaySnapshotFreshness>,
+    /// Settled `(when FORM . SPEC)` display-spec status from the walk that
+    /// produced this snapshot. `NoSites` allows live reuse,
+    /// `HasSitesOrUnknown` always denies it (never overridden by a buffer
+    /// property scan), and `NotWalked` (default for synthetic snapshots) falls
+    /// back to a conservative buffer source scan.
+    pub display_when_status: SnapshotDisplayWhenStatus,
+    /// Per-snapshot lock-free memo for the `fontified` span check.
+    #[doc(hidden)]
+    pub fontified_span_memo: SnapshotFontifiedMemo,
+    /// First buffer charpos of each contiguous invisible span skipped during
+    /// this walk, in walk order. GNU `it_props` (`src/xdisp.c:1012-1022`) runs
+    /// `handle_fontified_prop` (`src/xdisp.c:4667-4688`) BEFORE
+    /// `handle_invisible_prop` (`src/xdisp.c:5206-5244`), so
+    /// `fontification-functions` is invoked at the first char of an unfontified
+    /// invisible run even though the run itself emits no drawn glyphs. Empty
+    /// (zero heap allocation) for walks that skip no invisible spans.
+    pub invisible_entry_starts: Vec<LispCharPos1>,
+    /// For a spliced scroll-carried snapshot combining geometry-only prefix
+    /// rows with `FullPresentation` suffix rows, the first row index whose
+    /// `points` were preserved verbatim from a `FullPresentation` source.
+    /// When `content_kind.has_points()` is true, every row has points.
+    pub full_points_from_row: Option<i64>,
     /// Numeric matrix facts produced with this snapshot. Only the retained
     /// accepted output is current-matrix state; a query snapshot has no
     /// publication authority. Immutable Arc data is safe for concurrent readers.
@@ -4279,6 +4422,9 @@ pub struct FrameManager {
     /// are rare and pay the increment; redisplay can then reject a stale leaf
     /// plan in O(1) after arbitrary Lisp callbacks.
     pub window_topology_generation: u64,
+    /// Platform logical color map populated once per graphical connection open
+    /// (e.g. Win32 `Control Panel\Colors` `"System*"` entries).
+    pub platform_colors: std::sync::Arc<neomacs_display_protocol::PlatformColorMap>,
 }
 
 // --- E5-FM-6b snapshot/record impls (stage-4 W2/E5) ---
@@ -4728,6 +4874,14 @@ impl WindowDisplaySnapshotFreshness {
 }
 
 impl WindowDisplaySnapshot {
+    /// Whether this snapshot carries complete per-character display points for
+    /// `row` (either because the whole snapshot has points, or because `row`
+    /// belongs to a spliced `FullPresentation` suffix).
+    #[inline]
+    pub fn row_has_points(&self, row: i64) -> bool {
+        self.content_kind.has_points()
+            || self.full_points_from_row.is_some_and(|start| row >= start)
+    }
     /// Iterate canonical source order without materializing shared row cells.
     pub fn iter_points(&self) -> impl ExactSizeIterator<Item = DisplayPointSnapshot> + '_ {
         super::point_rows::WindowDisplayPointIter::new(&self.points, self.point_rows.as_ref())
@@ -4915,7 +5069,8 @@ impl WindowDisplaySnapshot {
     /// under hscroll 3: (-1 1), `posn-point' nil; GNU 31.1).
     pub fn position_hidden_by_hscroll(&self, pos: LispCharPos1) -> bool {
         self.rows.iter().any(|row| {
-            row.start_buffer_pos.is_some_and(|start| start <= pos)
+            row.leading_skip == DisplayRowLeadingSkip::Hscroll
+                && row.start_buffer_pos.is_some_and(|start| start <= pos)
                 && self
                     .iter_row_points(row.row)
                     .find(|point| point.role.is_position())
@@ -5004,10 +5159,40 @@ impl WindowDisplaySnapshot {
                 .or_else(|| run.first())
                 .cloned()
         };
-        if exact.is_some() {
-            return exact;
+        if let Some(point) = exact {
+            // An overlay `before-string` at `pos` precedes any buffer character
+            // at `pos`. When `pos` itself drew no glyph (e.g. `\r -> []`), GNU
+            // `pos_visible_p` overshoots the `before-string` and zero-glyph
+            // character to the next visible glyph on the same row.
+            if point.role == DisplayPointRole::OverlayString
+                && let Some(next) = self
+                    .iter_row_points(point.row)
+                    .find(|candidate| candidate.buffer_pos > pos && candidate.role.is_position())
+            {
+                return Some(next);
+            }
+            return Some(point);
         }
-        let row = self.row_for_buffer_pos(pos)?;
+        let Some(row) = self.row_for_buffer_pos(pos) else {
+            // A zero-glyph character (such as `\r -> []`) skipped right before
+            // a wrapped continuation row falls between two contiguous rows
+            // (`prev.end_buffer_pos < pos < next.start_buffer_pos`) with
+            // `prev.truncated_end_buffer_pos` absent. GNU `pos_visible_p`
+            // overshoots it to the continuation row's first visible glyph.
+            // Requiring contiguous `(row, y + height)` ensures a snapshot
+            // missing an entire visible row still returns `None`.
+            let next_row = self.rows.windows(2).find_map(|pair| {
+                let prev = &pair[0];
+                let next = &pair[1];
+                (prev.truncated_end_buffer_pos.is_none()
+                    && prev.row.saturating_add(1) == next.row
+                    && prev.y.saturating_add(prev.height) == next.y
+                    && prev.end_buffer_pos.is_some_and(|end| end < pos)
+                    && next.start_buffer_pos.is_some_and(|start| pos < start))
+                .then_some(next)
+            })?;
+            return self.iter_row_points(next_row.row).next();
+        };
         if Self::pos_in_truncated_tail(row, pos) {
             return self.truncated_tail_point(row);
         }
@@ -5020,6 +5205,12 @@ impl WindowDisplaySnapshot {
             .last();
         match (previous, next) {
             (Some(_), Some(next)) => Some(next),
+            // Leading invisible prefix (not hscroll): GNU `pos_visible_p`
+            // (`src/xdisp.c:1808-1813`) overshoots the invisible run to the
+            // first visible glyph on the row.
+            (None, Some(next)) if row.leading_skip == DisplayRowLeadingSkip::Invisible => {
+                Some(next)
+            }
             _ => None,
         }
     }
@@ -5143,7 +5334,29 @@ impl WindowDisplaySnapshot {
                 WindowSnapshotRowAtY::Within(row) => (row.row, Some(row)),
                 // GNU's ZV exit: the walk ran out of buffer above this Y, so the
                 // answer is the last text row's own end, which is point-max.
-                WindowSnapshotRowAtY::BelowLastTextRow(row) => return self.row_end_point(row),
+                // When a trailing-newline EOB overlay string published a
+                // sourceless insertion-boundary point on the row below the last
+                // finished `DisplayRowSnapshot`, prefer that boundary row.
+                WindowSnapshotRowAtY::BelowLastTextRow(row) => {
+                    if let Some(virtual_eob_row) = self
+                        .body_rows
+                        .iter()
+                        .filter(|body_row| body_row.output_row > row.row)
+                        .find_map(|body_row| {
+                            self.iter_row_points(body_row.output_row)
+                                .find(|point| {
+                                    point.role.is_hit_testable()
+                                        && y >= point.y
+                                        && y < point.y.saturating_add(point.height.max(1))
+                                })
+                                .map(|_| body_row.output_row)
+                        })
+                    {
+                        (virtual_eob_row, None)
+                    } else {
+                        return self.row_end_point(row);
+                    }
+                }
                 WindowSnapshotRowAtY::NoTextRow => return None,
             }
         };
@@ -5381,6 +5594,9 @@ impl PartialEq for WindowDisplaySnapshot {
             && self.line_number_cols == other.line_number_cols
             && self.buffer_modiff == other.buffer_modiff
             && self.layout_freshness == other.layout_freshness
+            && self.display_when_status == other.display_when_status
+            && self.invisible_entry_starts == other.invisible_entry_starts
+            && self.full_points_from_row == other.full_points_from_row
             && self.window_end_record == other.window_end_record
             && self.content_kind == other.content_kind
             && self.posn_matrix == other.posn_matrix
@@ -5415,6 +5631,10 @@ impl Default for WindowDisplaySnapshot {
             line_number_row_capacity: 0,
             buffer_modiff: None,
             layout_freshness: None,
+            display_when_status: SnapshotDisplayWhenStatus::NotWalked,
+            fontified_span_memo: SnapshotFontifiedMemo::new(),
+            invisible_entry_starts: Vec::new(),
+            full_points_from_row: None,
             posn_matrix: None,
             #[cfg(any(test, feature = "redisplay-test-policy"))]
             test_posn_object_extent_mode: None,
@@ -5713,6 +5933,7 @@ impl Default for FrameManager {
             next_navigation_intent_generation: std::num::NonZeroU64::MIN,
             pending_content_transition_intents: PendingContentTransitionIntents::default(),
             window_topology_generation: 1,
+            platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
         }
     }
 }
@@ -7984,7 +8205,7 @@ pub fn frame_config_scroll_bar_width(frame: &Frame) -> i32 {
         .and_then(|v| v.as_int())
         .and_then(|value| i32::try_from(value).ok())
         .filter(|value| *value > 0)
-        .unwrap_or(GUI_SCROLL_BAR_DEFAULT_WIDTH_PX as i32)
+        .unwrap_or_else(|| frame_default_scroll_bar_width_px(frame) as i32)
 }
 
 #[doc(hidden)]
@@ -8013,7 +8234,7 @@ pub fn frame_config_scroll_bar_height(frame: &Frame) -> i32 {
         .and_then(|v| v.as_int())
         .and_then(|value| i32::try_from(value).ok())
         .filter(|value| *value > 0)
-        .unwrap_or(GUI_SCROLL_BAR_DEFAULT_WIDTH_PX as i32)
+        .unwrap_or_else(|| frame_default_scroll_bar_width_px(frame) as i32)
 }
 
 #[doc(hidden)]
@@ -8049,6 +8270,21 @@ pub fn frame_has_horizontal_scroll_bar(frame: &Frame) -> bool {
 /// native window was a fraction of a column too narrow and the first frame
 /// came up one column short of the requested grid.
 pub const GUI_SCROLL_BAR_DEFAULT_WIDTH_PX: u32 = 16;
+
+/// Effective default scroll-bar thickness in pixels for a GUI frame that does
+/// not specify an explicit `scroll-bar-width` / `scroll-bar-height`, reading
+/// the native toolkit width recorded on the frame's display connection (e.g.
+/// macOS AppKit `[NSScroller scrollerWidthForControlSize:scrollerStyle:]`,
+/// GNU `src/nsterm.m:10586-10608` and `src/nsfns.m:2526-2542`) before falling
+/// back to [`GUI_SCROLL_BAR_DEFAULT_WIDTH_PX`].
+pub fn frame_default_scroll_bar_width_px(frame: &Frame) -> u32 {
+    match frame.display_identity() {
+        FrameDisplayIdentity::Graphical(display) => display
+            .default_scroll_bar_width_px()
+            .unwrap_or(GUI_SCROLL_BAR_DEFAULT_WIDTH_PX),
+        FrameDisplayIdentity::None => GUI_SCROLL_BAR_DEFAULT_WIDTH_PX,
+    }
+}
 
 // --- E5-K2 data accessors (stage-4 W2/E5) ---
 
@@ -9234,6 +9470,7 @@ impl FrameManager {
             next_navigation_intent_generation: std::num::NonZeroU64::MIN,
             pending_content_transition_intents: PendingContentTransitionIntents::default(),
             window_topology_generation: 1,
+            platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
         }
     }
 
@@ -9287,8 +9524,14 @@ pub fn char_property_window_buffer(
     frames: &FrameManager,
     window: WindowId,
 ) -> neovm_edit::emacs_core::textprop::WindowBufferLookup {
-    match frames.lookup_window(window).and_then(Window::buffer_id) {
-        Some(buffer) => neovm_edit::emacs_core::textprop::WindowBufferLookup::Buffer(buffer),
+    match frames.lookup_window(window) {
+        Some(Window::Leaf { buffer_id, .. }) => {
+            neovm_edit::emacs_core::textprop::WindowBufferLookup::Buffer(*buffer_id)
+        }
+        Some(Window::Internal { children, .. }) => match children.first().copied() {
+            Some(child) => neovm_edit::emacs_core::textprop::WindowBufferLookup::Internal(child),
+            None => neovm_edit::emacs_core::textprop::WindowBufferLookup::Missing,
+        },
         None => neovm_edit::emacs_core::textprop::WindowBufferLookup::Missing,
     }
 }

@@ -413,7 +413,7 @@ impl DisplayCurrentRowMutation for SetRowFringeBitmapMutation {
 
 pub(crate) struct TextRowOutputRenderState<'a> {
     automatic_composition: Option<neovm_core::emacs_core::composite::AutomaticCompositionRules>,
-    resolve_images_sync: bool,
+    pending_sync_images: Option<crate::types::PendingSyncImageQueue>,
     output: TextWindowOutputTarget<'a>,
     output_emitter: &'a mut WindowOutputEmitter,
     evaluator: &'a mut Context,
@@ -425,12 +425,13 @@ struct DisplayRowCurrentTextSourceState<
     FS: crate::neovm_bridge::FaceServices = crate::neovm_bridge::FaceResolver,
 > {
     automatic_composition: Option<neovm_core::emacs_core::composite::AutomaticCompositionRules>,
-    resolve_images_sync: bool,
+    pending_sync_images: Option<crate::types::PendingSyncImageQueue>,
     row_output: DisplayRowCurrentRowOutput<'emit>,
     evaluator: &'emit mut Context,
     font_metrics: &'emit mut Option<FontMetricsService>,
     measurement_mode: DisplayRowMeasurementMode,
     content_kind: neovm_core::window::SnapshotContentKind,
+    overline_margin: crate::types::OverlineMargin,
     face_resolver: &'face FS,
     face_ids: &'emit mut FrameFaceAttempt,
 }
@@ -441,10 +442,11 @@ struct DisplayRowCurrentSourceFragmentRenderState<
     FS: crate::neovm_bridge::FaceServices = crate::neovm_bridge::FaceResolver,
 > {
     automatic_composition: Option<neovm_core::emacs_core::composite::AutomaticCompositionRules>,
-    resolve_images_sync: bool,
+    pending_sync_images: Option<crate::types::PendingSyncImageQueue>,
     row_output: DisplayRowCurrentRowOutput<'emit>,
     font_metrics: &'emit mut Option<FontMetricsService>,
     measurement_mode: DisplayRowMeasurementMode,
+    overline_margin: crate::types::OverlineMargin,
     face_resolver: &'face FS,
     evaluator: &'emit mut Context,
     face_ids: &'emit mut FrameFaceAttempt,
@@ -569,25 +571,28 @@ where
 impl<'face, 'emit, FS: crate::neovm_bridge::FaceServices>
     DisplayRowCurrentTextSourceState<'face, 'emit, FS>
 {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         row_output: DisplayRowCurrentRowOutput<'emit>,
         evaluator: &'emit mut Context,
         font_metrics: &'emit mut Option<FontMetricsService>,
         measurement_mode: DisplayRowMeasurementMode,
         content_kind: neovm_core::window::SnapshotContentKind,
+        overline_margin: crate::types::OverlineMargin,
         face_resolver: &'face FS,
         face_ids: &'emit mut FrameFaceAttempt,
         automatic_composition: Option<neovm_core::emacs_core::composite::AutomaticCompositionRules>,
-        resolve_images_sync: bool,
+        pending_sync_images: Option<crate::types::PendingSyncImageQueue>,
     ) -> Self {
         Self {
             automatic_composition,
-            resolve_images_sync,
+            pending_sync_images,
             row_output,
             evaluator,
             font_metrics,
             measurement_mode,
             content_kind,
+            overline_margin,
             face_resolver,
             face_ids,
         }
@@ -629,8 +634,12 @@ impl<'face, 'emit, FS: crate::neovm_bridge::FaceServices>
             .then_some(&realize as &dyn Fn(&mut ResolvedFace));
         let mutation = DisplayRowCurrentSourceStepMutation {
             row_request,
-            renderer: DisplayRowRenderer::new(self.font_metrics, self.measurement_mode)
-                .with_content_kind(self.content_kind),
+            renderer: DisplayRowRenderer::new(
+                self.font_metrics,
+                self.measurement_mode,
+                self.overline_margin,
+            )
+            .with_content_kind(self.content_kind),
             source,
             source_state,
             context: DisplayRowRenderContext::new(
@@ -641,7 +650,7 @@ impl<'face, 'emit, FS: crate::neovm_bridge::FaceServices>
             )
             .with_face_realizer(realizer)
             .with_automatic_composition(self.automatic_composition)
-            .with_resolve_images_sync(self.resolve_images_sync),
+            .with_pending_sync_images(self.pending_sync_images.as_ref()),
             render_policy,
         };
         let (result, row_height_px, row_ascent_px) =
@@ -691,8 +700,12 @@ impl<'face, 'emit, FS: crate::neovm_bridge::FaceServices>
             .then_some(&realize as &dyn Fn(&mut ResolvedFace));
         let mutation = DisplayRowCurrentSourceStepMutation {
             row_request,
-            renderer: DisplayRowRenderer::new(self.font_metrics, self.measurement_mode)
-                .with_content_kind(self.content_kind),
+            renderer: DisplayRowRenderer::new(
+                self.font_metrics,
+                self.measurement_mode,
+                self.overline_margin,
+            )
+            .with_content_kind(self.content_kind),
             source,
             source_state,
             context: DisplayRowRenderContext::new(
@@ -703,7 +716,7 @@ impl<'face, 'emit, FS: crate::neovm_bridge::FaceServices>
             )
             .with_face_realizer(realizer)
             .with_automatic_composition(self.automatic_composition)
-            .with_resolve_images_sync(self.resolve_images_sync),
+            .with_pending_sync_images(self.pending_sync_images.as_ref()),
             render_policy,
         };
         let (result, row_height_px, row_ascent_px) = self
@@ -720,22 +733,25 @@ impl<'face, 'emit, FS: crate::neovm_bridge::FaceServices>
 impl<'face, 'emit, FS: crate::neovm_bridge::FaceServices>
     DisplayRowCurrentSourceFragmentRenderState<'face, 'emit, FS>
 {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         row_output: DisplayRowCurrentRowOutput<'emit>,
         font_metrics: &'emit mut Option<FontMetricsService>,
         measurement_mode: DisplayRowMeasurementMode,
+        overline_margin: crate::types::OverlineMargin,
         face_resolver: &'face FS,
         evaluator: &'emit mut Context,
         face_ids: &'emit mut FrameFaceAttempt,
         automatic_composition: Option<neovm_core::emacs_core::composite::AutomaticCompositionRules>,
-        resolve_images_sync: bool,
+        pending_sync_images: Option<crate::types::PendingSyncImageQueue>,
     ) -> Self {
         Self {
             automatic_composition,
-            resolve_images_sync,
+            pending_sync_images,
             row_output,
             font_metrics,
             measurement_mode,
+            overline_margin,
             face_resolver,
             evaluator,
             face_ids,
@@ -770,6 +786,7 @@ impl<'face, 'emit, FS: crate::neovm_bridge::FaceServices>
         let mut render_executor = DisplayRowRenderExecutor::new(
             self.font_metrics,
             self.measurement_mode,
+            self.overline_margin,
             self.face_resolver.resolver(),
             display_host,
             self.face_ids,
@@ -777,7 +794,7 @@ impl<'face, 'emit, FS: crate::neovm_bridge::FaceServices>
         )
         .with_face_realizer(realizer)
         .with_automatic_composition(self.automatic_composition)
-        .with_resolve_images_sync(self.resolve_images_sync);
+        .with_pending_sync_images(self.pending_sync_images.as_ref());
         let result = self.row_output.apply_current_row_mutation(
             DisplayRowNaturalSourceFragmentMutation {
                 request,
@@ -852,22 +869,25 @@ impl<'a> TextRowOutputRenderState<'a> {
         );
         Self {
             automatic_composition,
-            resolve_images_sync: false,
+            pending_sync_images: None,
             output,
             output_emitter,
             evaluator,
         }
     }
 
-    pub(crate) fn with_resolve_images_sync(mut self, enabled: bool) -> Self {
-        self.resolve_images_sync = enabled;
+    pub(crate) fn with_pending_sync_images(
+        mut self,
+        queue: Option<crate::types::PendingSyncImageQueue>,
+    ) -> Self {
+        self.pending_sync_images = queue;
         self
     }
 
     pub(crate) fn reborrow(&mut self) -> TextRowOutputRenderState<'_> {
         TextRowOutputRenderState {
             automatic_composition: self.automatic_composition,
-            resolve_images_sync: self.resolve_images_sync,
+            pending_sync_images: self.pending_sync_images.clone(),
             output: self.output.reborrow(),
             output_emitter: self.output_emitter,
             evaluator: self.evaluator,
@@ -971,15 +991,17 @@ impl<'a> TextRowOutputRenderState<'a> {
         &'emit mut self,
         font_metrics: &'emit mut Option<FontMetricsService>,
         measurement_mode: DisplayRowMeasurementMode,
+        overline_margin: crate::types::OverlineMargin,
         face_resolver: &'emit FaceResolver,
     ) -> TextRowSourceMeasureState<'emit> {
         TextRowSourceMeasureState {
             automatic_composition: self.automatic_composition,
-            resolve_images_sync: self.resolve_images_sync,
+            pending_sync_images: self.pending_sync_images.clone(),
             row_output: self.output.current_row_output(),
             evaluator: self.evaluator,
             font_metrics,
             measurement_mode,
+            overline_margin,
             face_resolver,
         }
     }
@@ -989,6 +1011,7 @@ impl<'a> TextRowOutputRenderState<'a> {
         font_metrics: &'emit mut Option<FontMetricsService>,
         measurement_mode: DisplayRowMeasurementMode,
         content_kind: neovm_core::window::SnapshotContentKind,
+        overline_margin: crate::types::OverlineMargin,
         face_resolver: &'emit FS,
         face_ids: &'emit mut FrameFaceAttempt,
     ) -> DisplayRowCurrentTextSourceState<'emit, 'emit, FS> {
@@ -998,10 +1021,11 @@ impl<'a> TextRowOutputRenderState<'a> {
             font_metrics,
             measurement_mode,
             content_kind,
+            overline_margin,
             face_resolver,
             face_ids,
             self.automatic_composition,
-            self.resolve_images_sync,
+            self.pending_sync_images.clone(),
         )
     }
 
@@ -1009,6 +1033,7 @@ impl<'a> TextRowOutputRenderState<'a> {
         &'emit mut self,
         font_metrics: &'emit mut Option<FontMetricsService>,
         measurement_mode: DisplayRowMeasurementMode,
+        overline_margin: crate::types::OverlineMargin,
         face_resolver: &'emit FS,
         face_ids: &'emit mut FrameFaceAttempt,
     ) -> DisplayRowCurrentSourceFragmentRenderState<'emit, 'emit, FS> {
@@ -1016,11 +1041,12 @@ impl<'a> TextRowOutputRenderState<'a> {
             self.output.current_row_output(),
             font_metrics,
             measurement_mode,
+            overline_margin,
             face_resolver,
             self.evaluator,
             face_ids,
             self.automatic_composition,
-            self.resolve_images_sync,
+            self.pending_sync_images.clone(),
         )
     }
 
@@ -1138,10 +1164,19 @@ pub(crate) struct TextRowSourceRenderState<
     font_metrics: &'a mut Option<FontMetricsService>,
     measurement_mode: DisplayRowMeasurementMode,
     content_kind: neovm_core::window::SnapshotContentKind,
+    overline_margin: crate::types::OverlineMargin,
     faces: WindowFaces<'a, FS>,
 }
 
 impl<'a, FS: crate::neovm_bridge::FaceServices> TextRowSourceRenderState<'a, FS> {
+    pub(crate) fn image_font_context_for_face(
+        &mut self,
+        face: &ResolvedFace,
+    ) -> Result<neomacs_display_protocol::ImageFaceFont, crate::font::metrics::ImageFontUnavailable>
+    {
+        crate::font::metrics::image_font_for_face(self.font_metrics.as_mut(), face)
+    }
+
     pub(crate) fn string_source_root_scope(
         &self,
     ) -> crate::string_property_snapshot::StringSourceRootScope {
@@ -1154,6 +1189,7 @@ impl<'a, FS: crate::neovm_bridge::FaceServices> TextRowSourceRenderState<'a, FS>
         output_render: TextRowOutputRenderState<'a>,
         font_metrics: &'a mut Option<FontMetricsService>,
         measurement_mode: DisplayRowMeasurementMode,
+        overline_margin: crate::types::OverlineMargin,
         faces: WindowFaces<'a, FS>,
     ) -> Self {
         Self {
@@ -1161,6 +1197,7 @@ impl<'a, FS: crate::neovm_bridge::FaceServices> TextRowSourceRenderState<'a, FS>
             font_metrics,
             measurement_mode,
             content_kind: neovm_core::window::SnapshotContentKind::FullPresentation,
+            overline_margin,
             faces,
         }
     }
@@ -1183,6 +1220,7 @@ impl<'a, FS: crate::neovm_bridge::FaceServices> TextRowSourceRenderState<'a, FS>
             font_metrics: self.font_metrics,
             measurement_mode: self.measurement_mode,
             content_kind: self.content_kind,
+            overline_margin: self.overline_margin,
             faces: self.faces,
         }
     }
@@ -1303,6 +1341,7 @@ impl<'a, FS: crate::neovm_bridge::FaceServices> TextRowSourceRenderState<'a, FS>
             fallback,
             row_char_width,
             self.measurement_mode,
+            self.overline_margin,
             self.font_metrics,
             start,
             right_edge,
@@ -1332,6 +1371,7 @@ impl<'a, FS: crate::neovm_bridge::FaceServices> TextRowSourceRenderState<'a, FS>
         self.output_render.measure_state(
             self.font_metrics,
             self.measurement_mode,
+            self.overline_margin,
             self.faces.pipeline_resolver(),
         )
     }
@@ -1693,7 +1733,11 @@ impl<'a, FS: crate::neovm_bridge::FaceServices> TextRowSourceRenderState<'a, FS>
             face_ids,
             roots,
         );
-        let mut renderer = DisplayRowRenderer::new(self.font_metrics, self.measurement_mode);
+        let mut renderer = DisplayRowRenderer::new(
+            self.font_metrics,
+            self.measurement_mode,
+            self.overline_margin,
+        );
         let mut policy = crate::display_source_append_plan::NaturalDisplayRowAppendRenderPolicy;
         let result = request.render_fragment_step_into_row_with_policy(
             &mut renderer,
@@ -1727,6 +1771,7 @@ impl<'a, FS: crate::neovm_bridge::FaceServices> TextRowSourceRenderState<'a, FS>
             .current_source_fragment_render_state(
                 self.font_metrics,
                 self.measurement_mode,
+                self.overline_margin,
                 self.faces.pipeline_services(),
                 face_ids,
             )
@@ -2381,6 +2426,7 @@ fn current_text_render_state<'emit, FS: crate::neovm_bridge::FaceServices>(
         state.font_metrics,
         state.measurement_mode,
         state.content_kind,
+        state.overline_margin,
         state.faces.pipeline_services(),
         face_ids,
     )
@@ -2388,11 +2434,12 @@ fn current_text_render_state<'emit, FS: crate::neovm_bridge::FaceServices>(
 
 pub(crate) struct TextRowSourceMeasureState<'a> {
     automatic_composition: Option<neovm_core::emacs_core::composite::AutomaticCompositionRules>,
-    resolve_images_sync: bool,
+    pending_sync_images: Option<crate::types::PendingSyncImageQueue>,
     row_output: DisplayRowCurrentRowOutput<'a>,
     evaluator: &'a mut Context,
     font_metrics: &'a mut Option<FontMetricsService>,
     measurement_mode: DisplayRowMeasurementMode,
+    overline_margin: crate::types::OverlineMargin,
     face_resolver: &'a FaceResolver,
 }
 
@@ -2406,11 +2453,12 @@ impl<'a> TextRowSourceMeasureState<'a> {
     ) -> Self {
         Self {
             automatic_composition: crate::neovm_bridge::current_string_composition_rules(evaluator),
-            resolve_images_sync: false,
+            pending_sync_images: None,
             row_output,
             evaluator,
             font_metrics,
             measurement_mode: DisplayRowMeasurementMode::LogicalCells,
+            overline_margin: crate::types::OverlineMargin::GNU_DEFAULT,
             face_resolver,
         }
     }
@@ -2441,7 +2489,11 @@ impl<'a> TextRowSourceMeasureState<'a> {
         let mut policy = crate::display_source_append_plan::NaturalDisplayRowAppendRenderPolicy;
         let mutation = DisplayRowCurrentSourceStepMutation {
             row_request,
-            renderer: DisplayRowRenderer::new(self.font_metrics, self.measurement_mode),
+            renderer: DisplayRowRenderer::new(
+                self.font_metrics,
+                self.measurement_mode,
+                self.overline_margin,
+            ),
             source: &mut source,
             source_state: &mut source_state,
             context: DisplayRowRenderContext::new(
@@ -2453,7 +2505,7 @@ impl<'a> TextRowSourceMeasureState<'a> {
                 ),
             )
             .with_automatic_composition(self.automatic_composition)
-            .with_resolve_images_sync(self.resolve_images_sync),
+            .with_pending_sync_images(self.pending_sync_images.as_ref()),
             render_policy: &mut policy,
         };
         let (result, row_height_px, row_ascent_px) = mutation.apply(&mut row)?;
@@ -2502,10 +2554,11 @@ fn current_text_measure_state<'emit>(
         state.font_metrics,
         state.measurement_mode,
         neovm_core::window::SnapshotContentKind::FullPresentation,
+        state.overline_margin,
         state.face_resolver,
         face_ids,
         state.automatic_composition,
-        state.resolve_images_sync,
+        state.pending_sync_images.clone(),
     )
 }
 

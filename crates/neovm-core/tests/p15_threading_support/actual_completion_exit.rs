@@ -182,6 +182,21 @@ impl Control {
         unreachable!("compile-only wake under scheduler lock")
     }
 
+    fn verify_invariants(_: &SchedulerState) -> Result<(), SchedulerIndexInconsistency> {
+        unreachable!("compile-only invariant check")
+    }
+
+    fn should_deliver_main_deadlock_on_exit_locked(_: &SchedulerState) -> bool {
+        unreachable!("compile-only main deadlock exit classification")
+    }
+
+    fn record_main_deadlock_locked(
+        _: &mut SchedulerState,
+        _: Result<(), SchedulerIndexInconsistency>,
+    ) {
+        unreachable!("compile-only main deadlock record")
+    }
+
     fn pick(_: &mut SchedulerState) -> Option<(ThreadKey, Option<Instant>)> {
         unreachable!("compile-only native ready queue selection")
     }
@@ -198,8 +213,12 @@ impl Control {
         unreachable!("compile-only native owner wake")
     }
 
-    fn has_eligible_owner_now(&self, _: &mut SchedulerState) -> bool {
+    fn has_eligible_owner_now(&self, _: &mut SchedulerState) -> (bool, Vec<u64>) {
         unreachable!("compile-only eligible owner check")
+    }
+
+    fn withhold_processes_on_select(&self, _: &[u64]) {
+        unreachable!("compile-only select-waiter process withholding")
     }
 
     fn era_ring_waiter(&self, _: &SchedulerState) -> bool {

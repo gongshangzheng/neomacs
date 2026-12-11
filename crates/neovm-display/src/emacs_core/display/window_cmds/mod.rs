@@ -2434,6 +2434,115 @@ pub fn builtin_neomacs_frame_edges(
     gui_frame_edges_value(eval, args.first(), args.get(1))
 }
 
+/// Left and top of a native-edge list.
+///
+/// `gui_frame_edges_value` answers nil for an initial or tty frame, and a
+/// four-element list otherwise. Anything else is not an origin.
+fn native_edge_origin(edges: Value) -> Option<(i64, i64)> {
+    if !edges.is_cons() {
+        return None;
+    }
+    let left = edges.cons_car().as_fixnum()?;
+    let rest = edges.cons_cdr();
+    if !rest.is_cons() {
+        return None;
+    }
+    Some((left, rest.cons_car().as_fixnum()?))
+}
+
+/// Display origin of `frame`, or of the selected frame when `frame` is omitted.
+///
+/// A missing or tty frame has no native origin. The pointer read still has to
+/// return a cons: GNU's toolkit query returns nil only for an initial or
+/// non-window frame (`src/xfns.c:7217-7218`), and the `neo` Lisp arm has no
+/// such fallback (`lisp/frame.el:2394-2396`). Callers treat that case as
+/// `(0, 0)`.
+fn frame_native_origin(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    frame: Option<&Value>,
+) -> (i64, i64) {
+    match gui_frame_edges_value(eval, frame, None) {
+        Ok(edges) => native_edge_origin(edges).unwrap_or((0, 0)),
+        Err(_) => (0, 0),
+    }
+}
+
+fn absolute_from_frame_local(origin_x: i64, origin_y: i64, x: i64, y: i64) -> Value {
+    Value::cons(
+        Value::fixnum(origin_x.saturating_add(x)),
+        Value::fixnum(origin_y.saturating_add(y)),
+    )
+}
+
+/// `(neomacs-mouse-absolute-pixel-position)` -> display coordinates.
+///
+/// GNU reads the host pointer in root coordinates (`src/xfns.c:7205-7228`,
+/// `src/w32fns.c:9697-9712`). This port has one pointer owner, the
+/// frame-local snapshot `mouse-pixel-position` already reads. Display
+/// coordinates are that snapshot plus the same native-edge origin
+/// `frame-edges` reports. No sample answers `(0 . 0)`, which is what the
+/// batch cluster asserts before any pointer event.
+#[doc(hidden)]
+pub fn builtin_neomacs_mouse_absolute_pixel_position(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    args: Vec<Value>,
+) -> EvalResult {
+    expect_args("neomacs-mouse-absolute-pixel-position", &args, 0)?;
+    let Some(state) = eval.command_loop().keyboard.mouse_pixel_position() else {
+        return Ok(Value::cons(Value::fixnum(0), Value::fixnum(0)));
+    };
+    let frame = match state.frame_id {
+        Some(frame_id) => match Value::registered_frame(frame_id.0) {
+            Some(frame) => Some(frame),
+            // The id was reclaimed. Do not borrow another frame's origin.
+            None => return Ok(absolute_from_frame_local(0, 0, state.x, state.y)),
+        },
+        None => None,
+    };
+    let (origin_x, origin_y) = frame_native_origin(eval, frame.as_ref());
+    Ok(absolute_from_frame_local(
+        origin_x, origin_y, state.x, state.y,
+    ))
+}
+
+/// `(neomacs-set-mouse-absolute-pixel-position X Y)` -> nil.
+///
+/// GNU warps the host pointer (`src/xfns.c:7230-7267`, `src/w32fns.c:9714-9739`).
+/// There is no pointer-warp host request, so this stores the frame-local
+/// point on the selected frame: display coordinates minus that frame's
+/// native origin. `set-mouse-pixel-position` (`src/frame.c:3457-3498`) is
+/// the frame-relative warp and writes the same snapshot directly.
+#[doc(hidden)]
+pub fn builtin_neomacs_set_mouse_absolute_pixel_position(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    args: Vec<Value>,
+) -> EvalResult {
+    expect_args("neomacs-set-mouse-absolute-pixel-position", &args, 2)?;
+    let x = expect_fixnum(&args[0])?;
+    let y = expect_fixnum(&args[1])?;
+    let frame_id = resolve_frame_id(eval, None, FrameDomain::Live)?;
+    let frame = Value::make_frame(frame_id.0);
+    let (origin_x, origin_y) = frame_native_origin(eval, Some(&frame));
+    eval.command_loop_mut().keyboard.set_mouse_pixel_position(
+        Some(frame_id),
+        x.saturating_sub(origin_x),
+        y.saturating_sub(origin_y),
+    );
+    Ok(Value::NIL)
+}
+
+/// Install the live absolute-pointer pair over the eval stubs.
+///
+/// Called from the frame-edges display step, which both production
+/// `register_subrs` and the display unit runtime already run. The Lisp
+/// names stay registered in the eval table.
+pub(crate) fn install_neomacs_mouse_absolute_pixel_position() {
+    neovm_eval::emacs_core::builtins::install_mouse_absolute_pixel_position(
+        builtin_neomacs_mouse_absolute_pixel_position,
+        builtin_neomacs_set_mouse_absolute_pixel_position,
+    );
+}
+
 /// `(tty-frame-geometry &optional FRAME)` -> terminal frame geometry alist.
 #[doc(hidden)]
 pub fn builtin_tty_frame_geometry(
@@ -5528,12 +5637,14 @@ pub fn builtin_delete_window_internal(
             // surviving window's point without recording (`use-time` and
             // `buffer-list` stay untouched; `delete-window` records afterward
             // via `set-frame-selected-window`).
-            sync_selected_window_buffer_in_state(frames, &mut buffers, fid);
             note_selected_window_buffer_in_state(frames, &mut buffers, fid);
             frames.get(fid).map(|frame| frame.selected_window)
         } else {
             None
         };
+        if new_selected.is_some() {
+            select_selected_window_buffer(eval, fid);
+        }
         if let Some(new_selected) = new_selected {
             eval.gnu_mark_selection(Some(old_selected), new_selected, false);
         }
@@ -5750,13 +5861,16 @@ pub fn remember_selected_window_point_in_state(
     }
 }
 
+/// GNU `Fselect_window`'s `Fset_buffer (w->contents)` (window.c:536) for
+/// FID's selected window, then that window's point. The switch goes through
+/// the Context seam, so the host mirrors follow the buffer.
 #[doc(hidden)]
-pub fn sync_selected_window_buffer_in_state(
-    frames: &FrameManager,
-    buffers: &mut neovm_edit::buffer::BufferManagerMut<'_>,
+pub fn select_selected_window_buffer(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
     fid: FrameId,
 ) {
-    let Some((buffer_id, point)) = frames
+    let Some((buffer_id, point)) = eval
+        .frame_manager()
         .get(fid)
         .and_then(|frame| frame.find_window(frame.selected_window))
         .and_then(|window| match window {
@@ -5771,7 +5885,8 @@ pub fn sync_selected_window_buffer_in_state(
     // GNU `command_loop_1` only realigns `current_buffer` with
     // `selected_window` via `set_buffer_internal`; it does not call
     // `record_buffer`.  Selection/display primitives record explicitly.
-    buffers.switch_current_unrecorded(buffer_id);
+    let _ = eval.select_current_buffer(buffer_id, neovm_edit::buffer::BufferRecording::Unrecorded);
+    let mut buffers = eval.buffer_manager_view_mut();
     if let Some(buffer) = buffers.get(buffer_id) {
         let byte_pos = buffer.lisp_pos_to_emacs_byte_pos(point);
         let _ = buffers.goto_buffer_emacs_byte_pos(buffer_id, byte_pos);
@@ -5912,7 +6027,7 @@ pub(crate) fn select_window(
             norecord.is_nil() || norecord.is_symbol_named("mark-for-redisplay", symbol_mode),
         );
     }
-    let (record_selection, run_buffer_list_hook, frame_changed, reset_input_frame) = {
+    let (fid, record_selection, run_buffer_list_hook, frame_changed, reset_input_frame) = {
         let (frames, mut buffers) = eval.frame_manager_and_buffer_view_mut();
         let selected_fid = ensure_selected_frame_id_in_state(frames, &mut buffers);
         // GNU `select_window' derives WINDOW_FRAME and selects that frame when
@@ -5951,7 +6066,6 @@ pub(crate) fn select_window(
         if record_selection {
             let _ = frames.note_window_selected(wid);
         }
-        sync_selected_window_buffer_in_state(frames, &mut buffers, fid);
         note_selected_window_buffer_in_state(frames, &mut buffers, fid);
         // GNU Fselect_window calls record_buffer when NORECORD is nil.
         // record_buffer updates buffer lists and hooks; display count/time are
@@ -5969,12 +6083,17 @@ pub(crate) fn select_window(
             && selected_window_buffer_state_in_frame(frames, fid)
                 .is_some_and(|(_, buffer_id)| !buffers.buffer_hooks_inhibited(buffer_id));
         (
+            fid,
             record_selection,
             run_buffer_list_hook,
             frame_changed,
             reset_input_frame,
         )
     };
+    // The buffer switch and the window's point, through the Context seam.
+    // Neither the selected-window note nor record_buffer above reads the
+    // current buffer, and no Lisp runs between them and this switch.
+    select_selected_window_buffer(eval, fid);
     if frame_changed {
         super::frame::sync_gui_frame_focus_redirects(eval)?;
         eval.sync_keyboard_terminal_owner();
@@ -7144,7 +7263,7 @@ fn scroll_down_batch_error() -> Flow {
 }
 
 fn scroll_lines_in_state(
-    vars: VariableView<'_>,
+    context_lines: i64,
     frames: &mut FrameManager,
     buffers: &mut neovm_edit::buffer::BufferManagerMut<'_>,
     arg: Option<&Value>,
@@ -7158,49 +7277,56 @@ fn scroll_lines_in_state(
                 .ok()
                 .and_then(|v| v.as_fixnum())
                 .unwrap_or(24);
-            let ctx = vars
-                .value_by_name("next-screen-context-lines")
-                .and_then(|v| v.as_fixnum())
-                .unwrap_or(2);
-            return -((wh - ctx).max(1) * direction);
+            return -((wh - context_lines).max(1) * direction);
         }
-        // Explicit line count.
-        let n = match v.kind() {
-            ValueKind::Fixnum(n) => n,
-            _ => 1,
-        };
-        return n * direction;
+        // Explicit line count / raw prefix arg (GNU `scroll_command`,
+        // `src/window.c:7011-7015`: `XFIXNUM (Fprefix_numeric_value (n)) * direction`).
+        let n = neovm_value::prefix::prefix_numeric_value(v);
+        return n.saturating_mul(direction);
     }
     // nil or absent: full window minus context lines.
     let wh = window_body_height_impl(frames, buffers, vec![])
         .ok()
         .and_then(|v| v.as_fixnum())
         .unwrap_or(24);
-    let ctx = vars
-        .value_by_name("next-screen-context-lines")
-        .and_then(|v| v.as_fixnum())
-        .unwrap_or(2);
-    (wh - ctx).max(1) * direction
+    (wh - context_lines).max(1) * direction
 }
+/// Whether `buffer_id` triggers GNU `window_scroll`'s `long_lines_truncated`
+/// condition (`src/window.c:6157-6176`).
+fn whole_scroll_long_lines_truncated(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    buffer_id: BufferId,
+) -> bool {
+    use neovm_edit::emacs_core::edit_host::EditHost;
+    let Some(buffer) = eval.edit.buffers.get(buffer_id) else {
+        return false;
+    };
+    if !buffer.long_line_optimizations_p() {
+        return false;
+    }
+    buffer.truncate_lines_p() || EditHost::long_line_partial_width_truncation(eval, buffer_id)
+}
+
 /// GNU `window_scroll_for_long_lines` (`src/window.c:6242-6315`), reached
 /// from `window_scroll` when `whole && long_lines_truncated`
 /// (`src/window.c:6157-6182`).  Whole-window scrolls only: nil ARG and `-`
-/// are whole, a numeric ARG is not (`src/window.c:7008-7014`).
+/// (`EQ (n, Qminus)`) are whole, a numeric ARG or uninterned `"-"` is not
+/// (`src/window.c:7007-7015`).
 ///
 /// The path is deliberately simplified exactly as GNU's: `n` is multiplied by
 /// `max (1, ht - next-screen-context-lines)`, motion goes through `vmotion`
 /// (`MotionEngine::ComputeMotion`), and scroll-margin /
-/// scroll-preserve-screen-position are not honored.  No Lisp runs on this
-/// path, so GNU's `specbind (Qfontification_functions, Qnil)`
-/// (`src/window.c:6178-6179`) has no observable counterpart here; the TUI row
-/// pins that a whole scroll runs no fontification function.
+/// scroll-preserve-screen-position are not honored. `run_scroll_command`
+/// switches to the selected window's buffer (`src/window.c:6992-6997`) and
+/// binds `fontification-functions` to `nil` (`src/window.c:6178-6179`) before
+/// calling this helper so `pos-visible-in-window-p` never runs fontification
+/// callbacks.
 fn try_scroll_long_lines(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     arg: Option<&Value>,
     direction: i64,
 ) -> Result<bool, Flow> {
-    use neovm_edit::emacs_core::edit_host::EditHost;
-    let minus = arg.is_some_and(|value| value.as_bare_symbol_name() == Some("-"));
+    let minus = arg.is_some_and(|value| neovm_value::value::eq_value(value, &Value::symbol("-")));
     let whole = match arg {
         None => true,
         Some(value) if value.is_nil() => true,
@@ -7225,16 +7351,7 @@ fn try_scroll_long_lines(
     else {
         return Ok(false);
     };
-    let truncated = {
-        let Some(buffer) = eval.edit.buffers.get(buffer_id) else {
-            return Ok(false);
-        };
-        if !buffer.long_line_optimizations_p() {
-            return Ok(false);
-        }
-        buffer.truncate_lines_p() || EditHost::long_line_partial_width_truncation(eval, buffer_id)
-    };
-    if !truncated {
+    if !whole_scroll_long_lines_truncated(eval, buffer_id) {
         return Ok(false);
     }
 
@@ -7338,6 +7455,99 @@ fn try_scroll_long_lines(
     Ok(true)
 }
 
+/// Mirror GNU `scroll_command` (`src/window.c:6992-7023`) and `window_scroll`
+/// (`src/window.c:6153-6199`):
+///
+/// 1. Unconditionally switch to the selected window's buffer under an
+///    `ExcursionScope` when it differs from the current buffer, restoring the
+///    caller's buffer and point on normal return or error.
+/// 2. Classify `whole` via GNU's `NILP (n) || EQ (n, Qminus)`
+///    (`src/window.c:7007-7015`), never by symbol name.
+/// 3. When `whole && (fast-but-imprecise-scrolling || long_lines_truncated)`,
+///    bind `fontification-functions` to `nil` on `specpdl` and unwind LIFO
+///    before leaving the excursion scope (`src/window.c:6178-6179, 6196`).
+fn run_scroll_command(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    arg: Option<Value>,
+    direction: i64,
+) -> EvalResult {
+    let whole = arg
+        .as_ref()
+        .is_none_or(|v| v.is_nil() || neovm_value::value::eq_value(v, &Value::symbol("-")));
+    let selected_buffer = {
+        let frame = ensure_selected_frame_id(eval);
+        let selected_window = eval
+            .frame_manager()
+            .get(frame)
+            .map(|frame| frame.selected_window);
+        if let Some(window) = selected_window {
+            // GNU window.c:6163, before Lisp-bearing motion queries.
+            eval.gnu_mark_window_redisplay(window);
+        }
+        selected_window.and_then(|wid| {
+            eval.frame_manager()
+                .get(frame)
+                .and_then(|frame| frame.find_window(wid))
+                .and_then(|window| window.buffer_id())
+        })
+    };
+    let run_in_window_buffer = |eval: &mut neovm_eval::emacs_core::eval::Context| -> EvalResult {
+        let inhibit_fontification = whole
+            && selected_buffer.is_some_and(|buffer_id| {
+                eval.builtin_var_value_by_name("fast-but-imprecise-scrolling")
+                    .is_some_and(|v| v.is_truthy())
+                    || whole_scroll_long_lines_truncated(eval, buffer_id)
+            });
+        let body = |eval: &mut neovm_eval::emacs_core::eval::Context| -> EvalResult {
+            if try_scroll_long_lines(eval, arg.as_ref(), direction)? {
+                eval.invalidate_redisplay();
+                return Ok(Value::NIL);
+            }
+            if crate::emacs_core::xdisp::motion::paging::try_scroll(eval, arg.clone(), direction)? {
+                eval.invalidate_redisplay();
+                return Ok(Value::NIL);
+            }
+            // Mirror GNU `sanitize_next_screen_context_lines` (`src/window.c:6233-6235`):
+            // `clip_to_bounds (0, next_screen_context_lines, 1000000)`.
+            let context_lines = eval
+                .builtin_var_value_by_name("next-screen-context-lines")
+                .and_then(|v| v.as_fixnum())
+                .unwrap_or(2)
+                .clamp(0, 1_000_000);
+            let (frames, mut buffers) = eval.frame_manager_and_buffer_view_mut();
+            let lines =
+                scroll_lines_in_state(context_lines, frames, &mut buffers, arg.as_ref(), direction);
+            let result = scroll_by_screen_lines(eval, lines, whole);
+            eval.invalidate_redisplay();
+            result
+        };
+        if inhibit_fontification {
+            let count = eval.specpdl().len();
+            eval.try_specbind_or_unwind_to(
+                count,
+                neovm_value::intern::WellKnown::FontificationFunctions.id(),
+                Value::NIL,
+            )?;
+            let result = body(eval);
+            eval.unbind_to_with_result(count, result)
+        } else {
+            body(eval)
+        }
+    };
+    if let Some(buffer_id) = selected_buffer
+        && eval.edit.buffers.current_buffer_id() != Some(buffer_id)
+    {
+        let mut excursion = neovm_eval::emacs_core::eval::ExcursionScope::enter(eval);
+        if let Err(flow) = excursion.context().set_current_buffer_unrecorded(buffer_id) {
+            return excursion.finish(Err(flow));
+        }
+        let result = run_in_window_buffer(excursion.context());
+        excursion.finish(result)
+    } else {
+        run_in_window_buffer(eval)
+    }
+}
+
 /// `(scroll-up &optional ARG)` — scroll text upward (forward in buffer).
 ///
 /// Mirror GNU Emacs Fscroll_up (window.c): move point forward by ARG lines
@@ -7348,40 +7558,7 @@ pub fn builtin_scroll_up(
     args: Vec<Value>,
 ) -> EvalResult {
     expect_max_args("scroll-up", &args, 1)?;
-    let arg = args.first().cloned();
-    {
-        let frame = ensure_selected_frame_id(eval);
-        if let Some(window) = eval
-            .frame_manager()
-            .get(frame)
-            .map(|frame| frame.selected_window)
-        {
-            // GNU window.c:6163, before Lisp-bearing motion queries.
-            eval.gnu_mark_window_redisplay(window);
-        }
-    }
-    if try_scroll_long_lines(eval, arg.as_ref(), 1)? {
-        eval.invalidate_redisplay();
-        return Ok(Value::NIL);
-    }
-    if crate::emacs_core::xdisp::motion::paging::try_scroll(eval, arg, 1)? {
-        eval.invalidate_redisplay();
-        return Ok(Value::NIL);
-    }
-    let whole = arg
-        .as_ref()
-        .is_none_or(|v| v.is_nil() || *v == Value::symbol("-"));
-    let (obarray, owner, frames, mut buffers) = eval.variable_view_and_frames_buffer_view_mut();
-    let lines = scroll_lines_in_state(
-        VariableView::new(obarray, owner),
-        frames,
-        &mut buffers,
-        arg.as_ref(),
-        1,
-    );
-    let result = scroll_by_screen_lines(eval, lines, whole);
-    eval.invalidate_redisplay();
-    result
+    run_scroll_command(eval, args.first().cloned(), 1)
 }
 /// `(scroll-down &optional ARG)` — scroll text downward (backward in buffer).
 ///
@@ -7393,40 +7570,7 @@ pub fn builtin_scroll_down(
     args: Vec<Value>,
 ) -> EvalResult {
     expect_max_args("scroll-down", &args, 1)?;
-    let arg = args.first().cloned();
-    {
-        let frame = ensure_selected_frame_id(eval);
-        if let Some(window) = eval
-            .frame_manager()
-            .get(frame)
-            .map(|frame| frame.selected_window)
-        {
-            // GNU window.c:6163, before Lisp-bearing motion queries.
-            eval.gnu_mark_window_redisplay(window);
-        }
-    }
-    if try_scroll_long_lines(eval, arg.as_ref(), -1)? {
-        eval.invalidate_redisplay();
-        return Ok(Value::NIL);
-    }
-    if crate::emacs_core::xdisp::motion::paging::try_scroll(eval, arg.clone(), -1)? {
-        eval.invalidate_redisplay();
-        return Ok(Value::NIL);
-    }
-    let whole = arg
-        .as_ref()
-        .is_none_or(|v| v.is_nil() || *v == Value::symbol("-"));
-    let (obarray, owner, frames, mut buffers) = eval.variable_view_and_frames_buffer_view_mut();
-    let lines = scroll_lines_in_state(
-        VariableView::new(obarray, owner),
-        frames,
-        &mut buffers,
-        arg.as_ref(),
-        -1,
-    );
-    let result = scroll_by_screen_lines(eval, lines, whole);
-    eval.invalidate_redisplay();
-    result
+    run_scroll_command(eval, args.first().cloned(), -1)
 }
 
 /// Point's location relative to the screen-line viewport used by scrolling.
@@ -10038,7 +10182,7 @@ pub(crate) fn x_create_frame_impl_prepared(
         if let Some(selected_wid) = frames.get(fid).map(|frame| frame.selected_window) {
             let _ = frames.note_window_selected(selected_wid);
         }
-        buffers.switch_current(current_buffer_id);
+        buffers.adopt_current_buffer(current_buffer_id);
     }
     Ok(Value::make_frame(fid.0))
 }
@@ -10243,8 +10387,7 @@ pub(crate) fn delete_frame_owned(
             {
                 let _ = eval.frame_manager_mut().note_window_selected(selected_wid);
             }
-            let (frames, mut buffers) = eval.frame_manager_read_and_buffer_view_mut();
-            sync_selected_window_buffer_in_state(frames, &mut buffers, replacement);
+            select_selected_window_buffer(eval, replacement);
         }
     }
     // FRAME_VALUE is used by the hooks after these hops, and once the
@@ -10263,8 +10406,7 @@ pub(crate) fn delete_frame_owned(
             FrameDeletion::Deleted {
                 selected: SelectedFrameAfterDeletion::Replaced(replacement),
             } => {
-                let (frames, mut buffers) = eval.frame_manager_read_and_buffer_view_mut();
-                sync_selected_window_buffer_in_state(frames, &mut buffers, replacement);
+                select_selected_window_buffer(eval, replacement);
             }
             FrameDeletion::Deleted {
                 selected: SelectedFrameAfterDeletion::Cleared,

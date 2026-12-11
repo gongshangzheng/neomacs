@@ -11,14 +11,14 @@ use super::super::{
     BOOTSTRAP_CORE_FEATURES, BootstrapDisplayConfig, DumpImageKind, EarlyCliAction, FontSizing,
     FrontendKind, Interactivity, PrimaryFrame, PrimaryWindowDisplayHost, PrimaryWindowSize,
     RuntimeMode, StartupOptions, adopt_existing_primary_gui_frame, bootstrap_buffers,
-    bootstrap_frame_metrics, bootstrap_frame_metrics_for_font_sizing,
-    bootstrap_frame_metrics_for_frontend, bootstrap_gui_display_config,
+    bootstrap_frame_metrics, bootstrap_frame_metrics_for_font_sizing, bootstrap_gui_display_config,
     bootstrap_tty_display_config, classify_early_cli_action, configure_gnu_startup_state,
     gui_frame_font_scale_from_observation, load_neomacs_gui_term_layer, parse_startup_options,
     publish_gui_frame, raw_dump_loadup_invocation, raw_loadup_command_line,
     render_fingerprint_text, render_help_text, render_startup_image_error, render_version_text,
     run_gnu_startup, runtime_mode_from_program_name, source_bootstrap_loadup_invocation,
-    startup_dimensions, sync_live_gui_frame_titles, sync_selected_gui_chrome_state,
+    startup_dimensions_for_gui, startup_dimensions_for_tty, sync_live_gui_frame_titles,
+    sync_selected_gui_chrome_state,
 };
 #[cfg(feature = "video")]
 use neomacs_display_protocol::VideoId;
@@ -2393,6 +2393,7 @@ fn partial_invalidation_read_on_renderer_exit_is_a_named_invariant_7_exception()
         // admit a retire; a headerless data source registers one without
         // needing the renderer.
         let request = ImageResolveRequest {
+            font: neomacs_display_protocol::ImageFontContext::Standalone,
             spec: test_image_spec_identity("invariant-7"),
             source: ImageResolveSource::Data(ImageDataSource::Isolated(EncodedBytes::new(
                 b"not an image".to_vec(),
@@ -2402,6 +2403,7 @@ fn partial_invalidation_read_on_renderer_exit_is_a_named_invariant_7_exception()
             rotation: ImageRotation::None,
             colors: ImageColorContext::default(),
             color_symbols: Default::default(),
+            platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
             mask: Default::default(),
             frame: ImageFrameIndex::new(3),
             animation: ImageAnimationPolicy::disabled(),
@@ -2457,6 +2459,7 @@ fn clear_then_failed_load_then_renderer_exit_is_zero() {
             cleared_after_presentation: 0,
         });
         let request = ImageResolveRequest {
+            font: neomacs_display_protocol::ImageFontContext::Standalone,
             spec: test_image_spec_identity("after-clear-load"),
             source: ImageResolveSource::Data(ImageDataSource::Isolated(EncodedBytes::new(
                 b"not an image".to_vec(),
@@ -2466,6 +2469,7 @@ fn clear_then_failed_load_then_renderer_exit_is_zero() {
             rotation: ImageRotation::None,
             colors: ImageColorContext::default(),
             color_symbols: Default::default(),
+            platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
             mask: Default::default(),
             frame: ImageFrameIndex::new(3),
             animation: ImageAnimationPolicy::disabled(),
@@ -2563,6 +2567,7 @@ fn post_clear_ready_load_invalidates_the_known_zero() {
         cleared_after_presentation: 0,
     });
     let request = ImageResolveRequest {
+        font: neomacs_display_protocol::ImageFontContext::Standalone,
         spec: test_image_spec_identity("after-clear-ready"),
         source: ImageResolveSource::Data(ImageDataSource::Isolated(EncodedBytes::new(
             b"not an image".to_vec(),
@@ -2572,6 +2577,7 @@ fn post_clear_ready_load_invalidates_the_known_zero() {
         rotation: ImageRotation::None,
         colors: ImageColorContext::default(),
         color_symbols: Default::default(),
+        platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
         mask: Default::default(),
         frame: ImageFrameIndex::new(3),
         animation: ImageAnimationPolicy::disabled(),
@@ -2720,6 +2726,7 @@ fn gui_startup() -> StartupOptions {
         gui: Default::default(),
         frontend: FrontendKind::Gui,
         forwarded_args: vec!["neomacs".to_string(), "-Q".to_string()],
+        explicit_display: None,
         terminal_device: None,
         noninteractive: false,
         daemon: None,
@@ -2791,6 +2798,54 @@ fn gui_startup_font_keeps_lisp_arguments_and_ignores_option_looking_operands() {
     );
 }
 
+#[test]
+fn windows_startup_resources_strip_exe_from_invocation_name() {
+    let default_opts = parse_startup_options(["neomacs.exe"].map(str::to_owned)).unwrap();
+    assert_eq!(
+        default_opts
+            .gui
+            .font_resource_query_for_platform("neomacs.exe", true)
+            .name,
+        "neomacs.font"
+    );
+    assert_eq!(
+        default_opts
+            .gui
+            .font_resource_query_for_platform("neomacs-0.0.22.exe", true)
+            .name,
+        "neomacs-0_0_22.font"
+    );
+    assert_eq!(
+        default_opts
+            .gui
+            .font_resource_query_for_platform("neomacs.bin", false)
+            .name,
+        "neomacs-bin.font"
+    );
+
+    let named_opts =
+        parse_startup_options(["neomacs.exe", "-name", "my.app"].map(str::to_owned)).unwrap();
+    assert_eq!(
+        named_opts
+            .gui
+            .font_resource_query_for_platform("neomacs.exe", true)
+            .name,
+        "my_app.font"
+    );
+
+    #[cfg(windows)]
+    {
+        let xrm_opts = parse_startup_options(
+            ["neomacs.exe", "-Q", "-xrm", "neomacs.font: Consolas-11"].map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(
+            xrm_opts.gui.prepare("neomacs.exe").1.as_deref(),
+            Some("Consolas-11")
+        );
+    }
+}
+
 fn gui_startup_with_args(args: &[&str]) -> StartupOptions {
     let mut forwarded_args = vec!["neomacs".to_string()];
     forwarded_args.extend(args.iter().map(|arg| (*arg).to_string()));
@@ -2798,6 +2853,7 @@ fn gui_startup_with_args(args: &[&str]) -> StartupOptions {
         gui: Default::default(),
         frontend: FrontendKind::Gui,
         forwarded_args,
+        explicit_display: None,
         terminal_device: None,
         noninteractive: false,
         daemon: None,
@@ -2817,6 +2873,7 @@ fn tty_batch_startup_with_args(args: &[&str]) -> StartupOptions {
         gui: Default::default(),
         frontend: FrontendKind::Tty,
         forwarded_args,
+        explicit_display: None,
         terminal_device: None,
         noninteractive: true,
         daemon: None,
@@ -3302,6 +3359,49 @@ fn parse_startup_options_normalizes_display_args_to_gnu_form() {
             "-Q".to_string()
         ]
     );
+    assert_eq!(startup.explicit_display.as_deref(), Some(":1"));
+}
+
+#[test]
+fn parse_startup_options_records_last_explicit_display_and_clears_for_tty() {
+    let gui = parse_startup_options([
+        "neomacs".to_string(),
+        "-d".to_string(),
+        ":0".to_string(),
+        "-display".to_string(),
+        ":2".to_string(),
+        "--display=wayland-1".to_string(),
+    ])
+    .expect("multiple display flags should parse");
+    assert_eq!(gui.explicit_display.as_deref(), Some("wayland-1"));
+
+    let nw = parse_startup_options([
+        "neomacs".to_string(),
+        "--display=:0".to_string(),
+        "-nw".to_string(),
+    ])
+    .expect("-nw with --display should parse");
+    assert_eq!(nw.frontend, FrontendKind::Tty);
+    assert_eq!(nw.explicit_display, None);
+
+    let batch = parse_startup_options([
+        "neomacs".to_string(),
+        "-d".to_string(),
+        ":0".to_string(),
+        "--batch".to_string(),
+    ])
+    .expect("--batch with -d should parse");
+    assert_eq!(batch.frontend, FrontendKind::Tty);
+    assert_eq!(batch.explicit_display, None);
+
+    let daemon = parse_startup_options([
+        "neomacs".to_string(),
+        "--display=:0".to_string(),
+        "--daemon".to_string(),
+    ])
+    .expect("--daemon with --display should parse");
+    assert_eq!(daemon.frontend, FrontendKind::Tty);
+    assert_eq!(daemon.explicit_display, None);
 }
 
 #[test]
@@ -3872,6 +3972,7 @@ fn primary_image_catalog_lookup_returns_pending_without_waiting_for_render_threa
     let repo_root = neomacs_infra::workspace_root();
     let image_path = repo_root.join("test/data/image/blank-100x200.png");
     let request = ImageResolveRequest {
+        font: neomacs_display_protocol::ImageFontContext::Standalone,
         spec: test_image_spec_identity(image_path.to_str().expect("utf8 path")),
         source: ImageResolveSource::File(ImageFileName::from_utf8(
             image_path.to_str().expect("utf8 path"),
@@ -3881,6 +3982,7 @@ fn primary_image_catalog_lookup_returns_pending_without_waiting_for_render_threa
         rotation: ImageRotation::None,
         colors: ImageColorContext::default(),
         color_symbols: Default::default(),
+        platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
         mask: Default::default(),
         frame: ImageFrameIndex::new(3),
         animation: ImageAnimationPolicy::disabled(),
@@ -3938,6 +4040,7 @@ fn primary_image_catalog_pending_layout_updates_when_the_decode_completes() {
     let image_metadata = Arc::new(ImageRenderState::default());
     let catalog = test_image_catalog(&cmd_tx, Arc::clone(&image_metadata));
     let request = ImageResolveRequest {
+        font: neomacs_display_protocol::ImageFontContext::Standalone,
         spec: test_image_spec_identity("pending-layout"),
         source: ImageResolveSource::Data(ImageDataSource::Isolated(EncodedBytes::new(
             b"not an image".to_vec(),
@@ -3947,6 +4050,7 @@ fn primary_image_catalog_pending_layout_updates_when_the_decode_completes() {
         rotation: ImageRotation::None,
         colors: ImageColorContext::default(),
         color_symbols: Default::default(),
+        platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
         mask: Default::default(),
         frame: ImageFrameIndex::new(3),
         animation: ImageAnimationPolicy::disabled(),
@@ -4007,6 +4111,7 @@ fn animation_frames_share_sequence_identity_and_retirement_advances_generation()
         b'G', b'I', b'F',
     ])));
     let mut request = ImageResolveRequest {
+        font: neomacs_display_protocol::ImageFontContext::Standalone,
         spec: test_image_spec_identity("animated.gif"),
         source: source.clone(),
         identity: test_file_image_identity("animated.gif"),
@@ -4014,6 +4119,7 @@ fn animation_frames_share_sequence_identity_and_retirement_advances_generation()
         rotation: ImageRotation::None,
         colors: ImageColorContext::default(),
         color_symbols: Default::default(),
+        platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
         mask: Default::default(),
         frame: ImageFrameIndex::new(0),
         animation: ImageAnimationPolicy::disabled(),
@@ -4060,6 +4166,7 @@ fn primary_image_catalog_does_not_block_on_render_command_backpressure() {
         }))
         .expect("fill command queue");
     let request = ImageResolveRequest {
+        font: neomacs_display_protocol::ImageFontContext::Standalone,
         spec: test_image_spec_identity("backpressure.png"),
         source: ImageResolveSource::Data(ImageDataSource::Isolated(EncodedBytes::new(vec![
             0x89, b'P', b'N', b'G',
@@ -4069,6 +4176,7 @@ fn primary_image_catalog_does_not_block_on_render_command_backpressure() {
         rotation: ImageRotation::None,
         colors: ImageColorContext::default(),
         color_symbols: Default::default(),
+        platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
         mask: Default::default(),
         animation: ImageAnimationPolicy::disabled(),
         frame: Default::default(),
@@ -4175,6 +4283,7 @@ fn primary_image_catalog_does_not_wait_for_renderer_metadata_lock() {
         x11_monitor_tracker: None,
     };
     let request = ImageResolveRequest {
+        font: neomacs_display_protocol::ImageFontContext::Standalone,
         spec: test_image_spec_identity("metadata-lock.png"),
         source: ImageResolveSource::Data(ImageDataSource::Isolated(EncodedBytes::new(vec![
             0x89, b'P', b'N', b'G',
@@ -4184,6 +4293,7 @@ fn primary_image_catalog_does_not_wait_for_renderer_metadata_lock() {
         rotation: ImageRotation::None,
         colors: ImageColorContext::default(),
         color_symbols: Default::default(),
+        platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
         mask: Default::default(),
         animation: ImageAnimationPolicy::disabled(),
         frame: Default::default(),
@@ -4250,6 +4360,7 @@ fn primary_display_host_expands_tilde_in_image_file_before_render_command() {
         x11_monitor_tracker: None,
     };
     let request = ImageResolveRequest {
+        font: neomacs_display_protocol::ImageFontContext::Standalone,
         spec: test_image_spec_identity("~/Pictures/Pik.png"),
         source: ImageResolveSource::File(ImageFileName::from_utf8("~/Pictures/Pik.png")),
         identity: test_file_image_identity("~/Pictures/Pik.png"),
@@ -4257,6 +4368,7 @@ fn primary_display_host_expands_tilde_in_image_file_before_render_command() {
         rotation: ImageRotation::None,
         colors: ImageColorContext::default(),
         color_symbols: Default::default(),
+        platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
         mask: Default::default(),
         animation: ImageAnimationPolicy::disabled(),
         frame: Default::default(),
@@ -4361,6 +4473,7 @@ fn primary_display_host_resolve_image_sync_returns_cached_decode_failure_promptl
         x11_monitor_tracker: None,
     };
     let request = ImageResolveRequest {
+        font: neomacs_display_protocol::ImageFontContext::Standalone,
         spec: test_image_spec_identity("failed-decode.png"),
         source: ImageResolveSource::Data(ImageDataSource::Isolated(EncodedBytes::new(vec![
             0xde, 0xad,
@@ -4370,6 +4483,7 @@ fn primary_display_host_resolve_image_sync_returns_cached_decode_failure_promptl
         rotation: ImageRotation::None,
         colors: ImageColorContext::default(),
         color_symbols: Default::default(),
+        platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
         mask: Default::default(),
         animation: ImageAnimationPolicy::disabled(),
         frame: Default::default(),
@@ -5181,7 +5295,11 @@ fn primary_window_display_host_round_trips_clipboard_requests_through_renderer()
             panic!("expected PRIMARY get command");
         };
         assert_eq!(selection, ClipboardSelection::Primary);
-        reply.send(Ok(Some("selected".to_owned()))).unwrap();
+        reply
+            .send(Ok(Some(neomacs_display_protocol::SelectionValue::decoded(
+                "selected",
+            ))))
+            .unwrap();
 
         let RenderCommand::Clipboard(ClipboardCommand::GetOwnership {
             selection, reply, ..
@@ -5225,7 +5343,9 @@ fn primary_window_display_host_round_trips_clipboard_requests_through_renderer()
         .expect("clipboard set should round-trip through renderer");
     assert_eq!(
         neovm_core::emacs_core::DisplayHost::primary_selection_text(&mut host).unwrap(),
-        Some("selected".to_owned())
+        Some(neomacs_display_protocol::SelectionValue::decoded(
+            "selected"
+        ))
     );
     assert_eq!(
         neovm_core::emacs_core::DisplayHost::primary_selection_owner(&mut host).unwrap(),
@@ -7397,6 +7517,64 @@ fn neo_selection_backend_forwards_nil_to_disown_clipboard_and_primary() {
 }
 
 #[test]
+fn neo_selection_backend_decodes_foreign_string_preserves_own_object_and_rejects_unsupported_targets()
+ {
+    let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
+        .expect("cached bootstrap evaluator");
+
+    let rendered = eval
+        .eval_str(
+            r#"
+        (progn
+          (require 'cl-lib)
+          (load "term/neo-win.el" nil t)
+          (let* ((window-system 'neo)
+                 (host-clip nil)
+                 (stored (propertize "a\r\nb\r\n" 'yank-handler '(my-handler)))
+                 (foreign-raw (propertize
+                               (encode-coding-string "h\u00e9llo\r\nworld\r\n" 'utf-8-unix)
+                               'foreign-selection 'UTF8_STRING)))
+            (cl-letf (((symbol-function 'neomacs-clipboard-set)
+                       (lambda (value) (setq host-clip value)))
+                      ((symbol-function 'neomacs-clipboard-get)
+                       (lambda () host-clip)))
+              (gui-set-selection 'CLIPBOARD stored)
+              (let ((own-utf8 (gui-get-selection 'CLIPBOARD 'UTF8_STRING))
+                    (own-str (gui-get-selection 'CLIPBOARD 'STRING))
+                    (own-targets (gui-get-selection 'CLIPBOARD 'TARGETS))
+                    (own-image (gui-get-selection 'CLIPBOARD 'image/png)))
+                (setq host-clip foreign-raw)
+                (let ((foreign-str (gui-get-selection 'CLIPBOARD 'STRING))
+                      (foreign-text (gui-get-selection 'CLIPBOARD 'TEXT))
+                      (foreign-utf8 (gui-get-selection 'CLIPBOARD 'UTF8_STRING))
+                      (foreign-inhibit (let ((inhibit-eol-conversion t))
+                                         (gui-get-selection 'CLIPBOARD 'STRING)))
+                      (foreign-unix (let ((selection-coding-system 'utf-8-unix))
+                                      (gui-get-selection 'CLIPBOARD 'STRING)))
+                      (foreign-targets (gui-get-selection 'CLIPBOARD 'TARGETS)))
+                  (list
+                   (eq own-utf8 stored)
+                   (eq own-str stored)
+                   (equal (get-text-property 0 'yank-handler own-utf8) '(my-handler))
+                   own-targets
+                   own-image
+                   (equal foreign-str "h\u00e9llo\nworld\n")
+                   (equal foreign-text "h\u00e9llo\nworld\n")
+                   (get-text-property 0 'foreign-selection foreign-str)
+                   (equal foreign-utf8 "h\u00e9llo\nworld\n")
+                   (equal foreign-inhibit "h\u00e9llo\r\nworld\r\n")
+                   (equal foreign-unix "h\u00e9llo\r\nworld\r\n")
+                   foreign-targets
+                   (assq 'CLIPBOARD neo--local-selection-alist)))))))
+        "#,
+        )
+        .map(|value| print_value_with_eval(&eval, &value))
+        .unwrap_or_else(|err| format!("{err:?}"));
+
+    assert_eq!(rendered, "(t t t nil nil t t nil t t t nil nil)");
+}
+
+#[test]
 fn neo_selection_backend_uses_backend_owned_primary_ownership_state() {
     let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
         .expect("cached bootstrap evaluator");
@@ -7465,6 +7643,7 @@ fn configure_gnu_startup_state_clears_window_system_for_tty_boots() {
         frontend: FrontendKind::Tty,
         forwarded_args: vec!["neomacs".to_string(), "-q".to_string()],
         gui: Default::default(),
+        explicit_display: None,
         terminal_device: Some("/dev/tty".to_string()),
         noninteractive: false,
         daemon: None,
@@ -7570,6 +7749,7 @@ fn live_tty_defface_keeps_dark_color_parent_attributes_through_inverse_video() {
         frontend: FrontendKind::Tty,
         forwarded_args: vec!["neomacs".to_string(), "-Q".to_string()],
         gui: Default::default(),
+        explicit_display: None,
         terminal_device: None,
         noninteractive: false,
         daemon: None,
@@ -7654,6 +7834,7 @@ fn configure_gnu_startup_state_marks_batch_mode_noninteractive() {
             "(princ 1)".to_string(),
         ],
         gui: Default::default(),
+        explicit_display: None,
         terminal_device: None,
         noninteractive: true,
         daemon: None,
@@ -7742,18 +7923,28 @@ fn bootstrap_buffers_seed_frame_with_renderer_metrics() {
 #[test]
 fn startup_dimensions_gui_matches_gnu_default_text_grid() {
     let metrics = bootstrap_frame_metrics();
-    let (width, height) = startup_dimensions(FrontendKind::Gui, metrics, false, false);
+    let default_display = gui_display_identity();
+    let (width, height) = startup_dimensions_for_gui(metrics, &default_display);
     // GNU's default GUI frame is an 80x36 text grid, minibuffer included
     // (frame.c gui_figure_window_size). The requested window reserves the
     // scroll bar + both 8px fringes on the sides and the menu + tool bars on
     // top, so the text grid lands on 80x36 instead of the chrome eating into
     // it. The GUI oracle row frame_text_height_matches_gnu_* checks the
     // realized frame against GNU.
-    // GNU xfns.c:x_set_scroll_bar_default_width uses the toolkit's pixel
-    // band, not a font cell; startup and layout share that default.
-    let side_chrome = neovm_core::window::GUI_SCROLL_BAR_DEFAULT_WIDTH_PX as f32 + 2.0 * 8.0;
-    let top_chrome = metrics.char_height
-        + neovm_core::window::default_gui_tool_bar_line_height(metrics.font_pixel_size) as f32;
+    // GNU xfns.c:x_set_scroll_bar_default_width / nsfns.m:2526-2542 use the
+    // toolkit's pixel band (not a font cell) plus 2 * internal-border-width
+    // (GNU nsfns.m:1348 = 2 px on macOS, 0 px on Linux GTK3); startup and
+    // layout share both defaults.
+    let border = 2.0 * neovm_core::window::GUI_DEFAULT_INTERNAL_BORDER_WIDTH as f32;
+    let side_chrome =
+        neovm_core::window::GUI_SCROLL_BAR_DEFAULT_WIDTH_PX as f32 + 2.0 * 8.0 + border;
+    let top_chrome = if cfg!(target_os = "macos") {
+        border
+    } else {
+        metrics.char_height
+            + neovm_core::window::default_gui_tool_bar_line_height(metrics.font_pixel_size) as f32
+            + border
+    };
     assert_eq!(
         width,
         (80.0 * metrics.char_width + side_chrome).round() as u32
@@ -7762,27 +7953,87 @@ fn startup_dimensions_gui_matches_gnu_default_text_grid() {
         height,
         (36.0 * metrics.char_height + top_chrome).round() as u32
     );
+
+    // An observed connection scroll-bar width (e.g. macOS 26 NSScroller = 17)
+    // routes through the same `startup_dimensions_for_gui` path.
+    let observed = neomacs_display_protocol::GraphicalDisplayIdentity::named(
+        neomacs_display_protocol::GraphicalBackend::Cocoa,
+        "cocoa-observed-17",
+    )
+    .expect("display identity");
+    observed.observe_default_scroll_bar_width_px(17);
+    let (observed_width, observed_height) = startup_dimensions_for_gui(metrics, &observed);
+    assert_eq!(observed_width, width + 1);
+    assert_eq!(observed_height, height);
+}
+
+#[test]
+fn per_display_default_scroll_bar_width_is_isolated_between_connections() {
+    let mut eval = create_bootstrap_evaluator_cached_with_features(&["neomacs"])
+        .expect("cached bootstrap evaluator");
+    let _bootstrap = bootstrap_buffers(&mut eval, 960, 640, gui_display());
+    let f1 = eval
+        .frame_manager()
+        .selected_frame()
+        .expect("selected frame")
+        .id;
+    let buf_id = eval.buffer_manager().current_buffer().unwrap().id();
+    let f2 = eval
+        .frame_manager_mut()
+        .create_frame("F2", 960, 640, buf_id);
+
+    let cocoa_17 = neomacs_display_protocol::GraphicalDisplayIdentity::named(
+        neomacs_display_protocol::GraphicalBackend::Cocoa,
+        "cocoa-17",
+    )
+    .expect("display identity");
+    cocoa_17.observe_default_scroll_bar_width_px(17);
+
+    let x11_default = neomacs_display_protocol::GraphicalDisplayIdentity::named(
+        neomacs_display_protocol::GraphicalBackend::X11,
+        ":99",
+    )
+    .expect("display identity");
+
+    {
+        use neovm_core::window::{DisplayFrameExt as _, FrameDisplayIdentity};
+        eval.frame_manager_mut()
+            .get_mut(f1)
+            .unwrap()
+            .set_display_identity(FrameDisplayIdentity::Graphical(cocoa_17));
+        let frame2 = eval.frame_manager_mut().get_mut(f2).unwrap();
+        frame2.set_display_identity(FrameDisplayIdentity::Graphical(x11_default));
+        frame2.window_system = Some(Value::symbol("neo"));
+        frame2.set_parameter(Value::symbol("window-system"), Value::symbol("neo"));
+        frame2.set_parameter(
+            Value::symbol("vertical-scroll-bars"),
+            Value::symbol("right"),
+        );
+    }
+
+    let sbw1 = eval
+        .eval_str("(list (frame-scroll-bar-width) (frame-parameter nil 'scroll-bar-width) (window-scroll-bar-width))")
+        .expect("f1 scroll-bar queries");
+    assert_eq!(print_value_with_eval(&eval, &sbw1), "(17 17 17)");
+
+    eval.frame_manager_mut().select_frame(f2);
+    let sbw2 = eval
+        .eval_str("(list (frame-scroll-bar-width) (frame-parameter nil 'scroll-bar-width) (window-scroll-bar-width))")
+        .expect("f2 scroll-bar queries");
+    assert_eq!(print_value_with_eval(&eval, &sbw2), "(16 16 16)");
 }
 
 #[test]
 fn startup_dimensions_noninteractive_tty_matches_gnu_initial_frame() {
-    let metrics = bootstrap_frame_metrics_for_frontend(FrontendKind::Tty);
-    assert_eq!(
-        startup_dimensions(FrontendKind::Tty, metrics, true, false),
-        (80, 25)
-    );
+    assert_eq!(startup_dimensions_for_tty(true, false), (80, 25));
 }
 
 #[test]
 fn startup_dimensions_daemon_skips_the_initial_tty_fatal_checks() {
-    let metrics = bootstrap_frame_metrics_for_frontend(FrontendKind::Tty);
     assert!(!initial_tty_fatal_checks_apply(false, true));
     assert!(!initial_tty_fatal_checks_apply(true, false));
     assert!(initial_tty_fatal_checks_apply(false, false));
-    assert_eq!(
-        startup_dimensions(FrontendKind::Tty, metrics, false, true),
-        (80, 25)
-    );
+    assert_eq!(startup_dimensions_for_tty(false, true), (80, 25));
 }
 
 #[test]

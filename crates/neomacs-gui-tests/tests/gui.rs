@@ -25,6 +25,9 @@ mod clatter_notification;
 #[path = "clear_face_cache_font_survival.rs"]
 mod clear_face_cache_font_survival;
 
+#[path = "position_query_fontification_extent.rs"]
+mod position_query_fontification_extent;
+
 #[path = "close_confirmation.rs"]
 mod close_confirmation;
 
@@ -119,6 +122,8 @@ mod dead_frame_primitives_gui_oracle;
 mod gui_synchronous_bar_resize_oracle;
 #[path = "gui_window_resize_remainder_oracle.rs"]
 mod gui_window_resize_remainder_oracle;
+#[path = "macos_delete_keys_oracle.rs"]
+mod macos_delete_keys_oracle;
 #[path = "macos_frame_geometry_oracle.rs"]
 mod macos_frame_geometry_oracle;
 #[path = "macos_move_frame_functions_oracle.rs"]
@@ -193,6 +198,9 @@ mod font_name_pattern_resize;
 
 #[path = "font_open_gui_oracle.rs"]
 mod font_open_gui_oracle;
+
+#[path = "color_resolution_gui_oracle.rs"]
+mod color_resolution_gui_oracle;
 
 #[path = "font_otf_spec_selection.rs"]
 mod font_otf_spec_selection;
@@ -279,6 +287,8 @@ mod ligature_compose;
 
 #[path = "macos_native_menus.rs"]
 mod macos_native_menus;
+#[path = "macos_startup_geometry_oracle.rs"]
+mod macos_startup_geometry_oracle;
 
 #[path = "macos_menu_bar_oracle.rs"]
 mod macos_menu_bar_oracle;
@@ -293,6 +303,9 @@ mod minibuffer_selected_window;
 
 #[path = "mini_query_geometry_gui_oracle.rs"]
 mod mini_query_geometry_gui_oracle;
+
+#[path = "mouse_absolute_divider_drag_gui_oracle.rs"]
+mod mouse_absolute_divider_drag_gui_oracle;
 
 #[path = "mouse_position_in_root_frame_gui_oracle.rs"]
 mod mouse_position_in_root_frame_gui_oracle;
@@ -481,5 +494,35 @@ mod font_get_glyphs_hidpi_gui_oracle;
 mod image_first_property_gui_oracle;
 
 #[cfg(target_os = "linux")]
+#[path = "image_face_metrics_gui_oracle.rs"]
+mod image_face_metrics_gui_oracle;
+
+#[cfg(target_os = "linux")]
+#[path = "image_face_context_gui_oracle.rs"]
+mod image_face_context_gui_oracle;
+
+#[cfg(target_os = "linux")]
 #[path = "window_skip_needs_no_redisplay_gui_oracle.rs"]
 mod window_skip_needs_no_redisplay_gui_oracle;
+
+#[cfg(target_os = "linux")]
+#[path = "motion_display_when_point_dependency.rs"]
+mod motion_display_when_point_dependency;
+#[cfg(target_os = "linux")]
+#[path = "overline_margin_gui_oracle.rs"]
+mod overline_margin_gui_oracle;
+
+#[cfg(target_os = "linux")]
+#[path = "clipboard_crlf_gui_oracle.rs"]
+mod clipboard_crlf_gui_oracle;
+#[cfg(target_os = "linux")]
+#[path = "motion_snapshot_admission_gui_oracle.rs"]
+mod motion_snapshot_admission_gui_oracle;
+
+#[cfg(target_os = "linux")]
+#[path = "hosted_parallel_opt_in_gui.rs"]
+mod hosted_parallel_opt_in_gui;
+
+#[cfg(target_os = "linux")]
+#[path = "issue_963_overlay_string_click_gui_oracle.rs"]
+mod issue_963_overlay_string_click_gui_oracle;

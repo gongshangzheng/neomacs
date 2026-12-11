@@ -515,7 +515,12 @@ fn chrome_face_pixel_height_uses_ceil_for_fractional_metrics() {
     };
 
     assert_eq!(
-        chrome_face_pixel_height(&face, 14.1, neomacs_display_protocol::DeviceScale::ONE),
+        chrome_face_pixel_height(
+            &face,
+            14.1,
+            neomacs_display_protocol::DeviceScale::ONE,
+            crate::types::OverlineMargin::GNU_DEFAULT,
+        ),
         20.0
     );
     assert_eq!(
@@ -523,14 +528,33 @@ fn chrome_face_pixel_height_uses_ceil_for_fractional_metrics() {
             &face,
             14.1,
             neomacs_display_protocol::DeviceScale::new(2.0).unwrap(),
+            crate::types::OverlineMargin::GNU_DEFAULT,
         ),
         19.0,
         "positive box widths reserve GNU device pixels at HiDPI scale"
     );
 
+    face.overline = true;
+    assert_eq!(
+        chrome_face_pixel_height(
+            &face,
+            14.1,
+            neomacs_display_protocol::DeviceScale::new(2.0).unwrap(),
+            crate::types::OverlineMargin::GNU_DEFAULT,
+        ),
+        20.0,
+        "overline-margin reserves GNU device pixels consistently with :box at HiDPI scale"
+    );
+    face.overline = false;
+
     face.font_line_height = 0.0;
     assert_eq!(
-        chrome_face_pixel_height(&face, 14.1, neomacs_display_protocol::DeviceScale::ONE),
+        chrome_face_pixel_height(
+            &face,
+            14.1,
+            neomacs_display_protocol::DeviceScale::ONE,
+            crate::types::OverlineMargin::GNU_DEFAULT,
+        ),
         17.0
     );
 }
@@ -543,7 +567,12 @@ fn chrome_face_pixel_height_uses_smaller_realized_face_like_gnu() {
     };
 
     assert_eq!(
-        chrome_face_pixel_height(&face, 14.1, neomacs_display_protocol::DeviceScale::ONE),
+        chrome_face_pixel_height(
+            &face,
+            14.1,
+            neomacs_display_protocol::DeviceScale::ONE,
+            crate::types::OverlineMargin::GNU_DEFAULT,
+        ),
         12.0
     );
 }
@@ -1353,6 +1382,45 @@ fn test_gui_frame_cursor_color_keeps_contrasting_parameter_like_gnu() {
     let cursor_color = frame_cursor_color_pixel(frame, evaluator.face_table());
 
     assert_eq!(cursor_color, 0xff0000);
+}
+
+#[test]
+fn test_frame_parameters_resolve_platform_logical_colors() {
+    let mut evaluator = neovm_core::emacs_core::eval_hook_installers::new_context();
+    evaluator.set_platform_colors(neomacs_display_protocol::PlatformColorMap::new(vec![
+        ("SystemWindow".into(), (0x12, 0x34, 0x56)),
+        ("SystemWindowText".into(), (0xab, 0xcd, 0xef)),
+    ]));
+    let buf_id = evaluator
+        .buffer_manager_mut()
+        .create_buffer("*platform-colors*");
+    let frame_id = evaluator
+        .frame_manager_mut()
+        .create_frame("test", 800, 600, buf_id);
+    {
+        let frame = evaluator.frame_manager_mut().get_mut(frame_id).unwrap();
+        frame.set_window_system(Some(Value::symbol("neo")));
+        frame.set_known_parameter(FrameParam::BackgroundColor, Value::string("SystemWindow"));
+        frame.set_known_parameter(
+            FrameParam::ForegroundColor,
+            Value::string("systemwindowtext"),
+        );
+        frame.set_known_parameter(FrameParam::CursorColor, Value::string("SystemWindowText"));
+    }
+    let frame = evaluator.frame_manager().get(frame_id).unwrap();
+
+    assert_eq!(
+        frame_background_color_pixel(frame, evaluator.face_table()),
+        0x123456
+    );
+    assert_eq!(
+        frame_foreground_color_pixel(frame, evaluator.face_table()),
+        0xabcdef
+    );
+    assert_eq!(
+        frame_cursor_color_pixel(frame, evaluator.face_table()),
+        0xabcdef
+    );
 }
 
 #[test]
@@ -4110,8 +4178,20 @@ fn test_realize_face_height_absolute() {
     let mut face = NeoFace::new("tall");
     face.height = Some(FaceHeight::Absolute(240)); // 24pt
     let realized = resolver.realize_face(&face);
-    let expected = crate::font::sizing::face_height_to_gnu_x11_fallback_pixels(240);
+    let expected = resolver.font_sizing().face_height_to_layout_pixels(240);
     assert!((realized.font_size - expected).abs() < 0.1);
+
+    let x11_resolver = FaceResolver::new_with_font_sizing(
+        &table,
+        0x00FFFFFF,
+        0x00000000,
+        14.0,
+        None,
+        crate::font::sizing::FontSizing::gnu_x11_fallback(),
+    );
+    let x11_realized = x11_resolver.realize_face(&face);
+    let x11_expected = crate::font::sizing::face_height_to_gnu_x11_fallback_pixels(240);
+    assert!((x11_realized.font_size - x11_expected).abs() < 0.1);
 }
 
 #[test]

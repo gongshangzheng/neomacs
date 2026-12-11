@@ -27,7 +27,8 @@ fn line_number_modes_declare_their_point_motion_body_dependency() {
 fn window_params_construction() {
     let params = WindowParams {
         space_image_catalog: None,
-        resolve_images_sync: false,
+        platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
+        pending_sync_images: None,
         window_id: 12345,
         buffer_id: 67890,
         bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
@@ -84,6 +85,7 @@ fn window_params_construction() {
         cursor_kind: neomacs_display_protocol::frame_glyphs::CursorKind::FilledBox,
         cursor_bar_width: CursorBarWidth::TWO,
         x_stretch_cursor: false,
+        cursor_follow_glyph: false,
         cursor_color: 0x00000000,
         cursor_foreground: 0x00ffffff,
         cursor_effects: None,
@@ -98,6 +100,7 @@ fn window_params_construction() {
         fill_column_indicator_char: '|',
         fill_column_indicator_fg: 0x00808080,
         extra_line_spacing: 0.0,
+        overline_margin: OverlineMargin::GNU_DEFAULT,
         selective_display: 0,
         escape_glyph_fg: 0x00FF0000,
         nobreak_char_display: NobreakDisplayMode::HighlightOriginal,
@@ -145,7 +148,8 @@ fn window_params_construction() {
 fn window_params_minibuffer() {
     let params = WindowParams {
         space_image_catalog: None,
-        resolve_images_sync: false,
+        platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
+        pending_sync_images: None,
         window_id: 1,
         buffer_id: 1,
         bounds: Rect::new(0.0, 580.0, 800.0, 20.0),
@@ -202,6 +206,7 @@ fn window_params_minibuffer() {
         cursor_kind: neomacs_display_protocol::frame_glyphs::CursorKind::FilledBox,
         cursor_bar_width: CursorBarWidth::TWO,
         x_stretch_cursor: false,
+        cursor_follow_glyph: false,
         cursor_color: 0x00000000,
         cursor_foreground: 0x00ffffff,
         cursor_effects: None,
@@ -216,6 +221,7 @@ fn window_params_minibuffer() {
         fill_column_indicator_char: '|',
         fill_column_indicator_fg: 0,
         extra_line_spacing: 0.0,
+        overline_margin: OverlineMargin::GNU_DEFAULT,
         selective_display: 0,
         escape_glyph_fg: 0,
         nobreak_char_display: NobreakDisplayMode::Literal,
@@ -241,7 +247,8 @@ fn window_params_minibuffer() {
 fn window_params_clone() {
     let params = WindowParams {
         space_image_catalog: None,
-        resolve_images_sync: false,
+        platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
+        pending_sync_images: None,
         window_id: 1,
         buffer_id: 1,
         bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
@@ -298,6 +305,7 @@ fn window_params_clone() {
         cursor_kind: neomacs_display_protocol::frame_glyphs::CursorKind::Bar,
         cursor_bar_width: CursorBarWidth::new(3),
         x_stretch_cursor: false,
+        cursor_follow_glyph: false,
         cursor_color: 0x00000000,
         cursor_foreground: 0x00ffffff,
         cursor_effects: None,
@@ -312,6 +320,7 @@ fn window_params_clone() {
         fill_column_indicator_char: '|',
         fill_column_indicator_fg: 0,
         extra_line_spacing: 2.0,
+        overline_margin: OverlineMargin::GNU_DEFAULT,
         selective_display: 3,
         escape_glyph_fg: 0,
         nobreak_char_display: NobreakDisplayMode::Escape,
@@ -367,6 +376,7 @@ fn frame_params_construction() {
         divider_first_fg: 0x00555555,
         divider_last_fg: 0x00333333,
         face_near_same_color_threshold: 30_000,
+        overline_margin: OverlineMargin::GNU_DEFAULT,
     };
     assert_eq!(fp.width, 1920.0);
     assert_eq!(fp.height, 1080.0);
@@ -402,6 +412,7 @@ fn frame_params_no_dividers() {
         divider_first_fg: 0,
         divider_last_fg: 0,
         face_near_same_color_threshold: 30_000,
+        overline_margin: OverlineMargin::GNU_DEFAULT,
     };
     assert_eq!(fp.right_divider_width, 0);
     assert_eq!(fp.bottom_divider_width, 0);
@@ -431,6 +442,7 @@ fn frame_params_clone() {
         divider_first_fg: 0x00CCCCCC,
         divider_last_fg: 0x00DDDDDD,
         face_near_same_color_threshold: 30_000,
+        overline_margin: OverlineMargin::GNU_DEFAULT,
     };
     let cloned = fp.clone();
     assert_eq!(cloned.width, fp.width);
@@ -463,6 +475,7 @@ fn frame_params_debug() {
         divider_first_fg: 0,
         divider_last_fg: 0,
         face_near_same_color_threshold: 30_000,
+        overline_margin: OverlineMargin::GNU_DEFAULT,
     };
     let debug_str = format!("{:?}", fp);
     assert!(debug_str.contains("FrameParams"));

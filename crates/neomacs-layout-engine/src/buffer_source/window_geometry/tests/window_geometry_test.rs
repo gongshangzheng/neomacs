@@ -12,7 +12,8 @@ use neovm_core::window::{FrameId, WindowId};
 fn window_params() -> WindowParams {
     WindowParams {
         space_image_catalog: None,
-        resolve_images_sync: false,
+        platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
+        pending_sync_images: None,
         window_id: 1,
         buffer_id: 1,
         bounds: Rect::new(0.0, 8.0, 240.0, 120.0),
@@ -69,6 +70,7 @@ fn window_params() -> WindowParams {
         cursor_kind: neomacs_display_protocol::frame_glyphs::CursorKind::FilledBox,
         cursor_bar_width: neomacs_display_protocol::cursor::CursorBarWidth::TWO,
         x_stretch_cursor: false,
+        cursor_follow_glyph: false,
         cursor_color: 0x00ff_ffff,
         cursor_foreground: 0,
         cursor_effects: None,
@@ -83,6 +85,7 @@ fn window_params() -> WindowParams {
         fill_column_indicator_char: '|',
         fill_column_indicator_fg: 0,
         extra_line_spacing: 0.0,
+        overline_margin: crate::types::OverlineMargin::GNU_DEFAULT,
         selective_display: 0,
         escape_glyph_fg: 0,
         nobreak_char_display: crate::types::NobreakDisplayMode::Literal,
@@ -796,4 +799,45 @@ fn widen_body_for_shorter_face_widens_for_one_pixel_shorter_face() {
         "a 1px shorter face (18px vs 19px) saves >1 row across a 565px viewport; got {}",
         geometry.matrix_body_rows
     );
+}
+
+#[test]
+fn measurement_pixels_reserves_estimated_rows_while_keeping_pixel_ceiling_914() {
+    let mut params = window_params();
+    params.window_system = true;
+    params.char_height = 16.0;
+    params.smallest_opened_font_height = Some(16);
+    params.measurement_pixels = std::num::NonZeroUsize::new(1600);
+    let request = geometry_request(&params, 8.0, 16.0, 0.0, 0.0, 0.0);
+    let geometry = request.into_geometry(LineNumberFieldLayout::new(0, params.char_width));
+    // Logical 1px-row ceiling stays 1600 so tiny-image rows never clip early.
+    assert_eq!(geometry.max_rows, 1600);
+    // Initial matrix reservation on GUI uses font height (1600 / 16 = 100), not 1600.
+    assert_eq!(geometry.display_text_rows, 100);
+    assert_eq!(geometry.matrix_body_rows, 100);
+
+    // `measurement_pixels` is in frame units on every frame kind:
+    // - Production TTY frame (`char_height = 1.0`): 48 / 1.0 = 48 rows.
+    let mut tty_params = window_params();
+    tty_params.window_system = false;
+    tty_params.char_width = 1.0;
+    tty_params.char_height = 1.0;
+    tty_params.measurement_pixels = std::num::NonZeroUsize::new(48);
+    let tty_geometry = geometry_request(&tty_params, 1.0, 1.0, 0.0, 0.0, 0.0)
+        .into_geometry(LineNumberFieldLayout::new(0, tty_params.char_width));
+    assert_eq!(tty_geometry.max_rows, 48);
+    assert_eq!(tty_geometry.display_text_rows, 48);
+    assert_eq!(tty_geometry.matrix_body_rows, 48);
+
+    // - Scaled terminal-cell fixture (`char_height = 16.0`): 48 / 16.0 = 3 rows,
+    //   consistent with `visibility_bottom_y` and `source_interpretation_rows`.
+    let mut scaled_tty_params = window_params();
+    scaled_tty_params.window_system = false;
+    scaled_tty_params.char_height = 16.0;
+    scaled_tty_params.measurement_pixels = std::num::NonZeroUsize::new(48);
+    let scaled_tty_geometry = geometry_request(&scaled_tty_params, 8.0, 16.0, 0.0, 0.0, 0.0)
+        .into_geometry(LineNumberFieldLayout::new(0, scaled_tty_params.char_width));
+    assert_eq!(scaled_tty_geometry.max_rows, 48);
+    assert_eq!(scaled_tty_geometry.display_text_rows, 3);
+    assert_eq!(scaled_tty_geometry.matrix_body_rows, 3);
 }

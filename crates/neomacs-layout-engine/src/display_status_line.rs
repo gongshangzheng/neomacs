@@ -187,6 +187,7 @@ pub(crate) struct ChromeRowRenderServices<'emit, 'face> {
     automatic_composition: Option<neovm_core::emacs_core::composite::AutomaticCompositionRules>,
     font_metrics: &'emit mut Option<FontMetricsService>,
     measurement_mode: DisplayRowMeasurementMode,
+    overline_margin: crate::types::OverlineMargin,
     face_resolver: &'face FaceResolver,
     face_ids: &'emit mut FrameFaceAttempt,
     face_realizer: Option<&'emit dyn Fn(&mut ResolvedFace)>,
@@ -201,11 +202,13 @@ impl<'emit, 'face> ChromeRowRenderServices<'emit, 'face> {
         self.automatic_composition = rules;
         self
     }
+
     pub(crate) fn new(
         font_metrics: &'emit mut Option<FontMetricsService>,
         face_resolver: &'face FaceResolver,
         face_ids: &'emit mut FrameFaceAttempt,
         root_scope: StringSourceRootScope,
+        overline_margin: crate::types::OverlineMargin,
     ) -> Self {
         Self {
             automatic_composition: None,
@@ -213,6 +216,7 @@ impl<'emit, 'face> ChromeRowRenderServices<'emit, 'face> {
             measurement_mode: DisplayRowMeasurementMode::from_frame_window_system(
                 face_resolver.is_window_system(),
             ),
+            overline_margin,
             face_resolver,
             face_ids,
             face_realizer: None,
@@ -233,6 +237,7 @@ impl<'emit, 'face> ChromeRowRenderServices<'emit, 'face> {
             automatic_composition: self.automatic_composition,
             font_metrics: self.font_metrics,
             measurement_mode: self.measurement_mode,
+            overline_margin: self.overline_margin,
             face_resolver: self.face_resolver,
             face_ids: self.face_ids,
             face_realizer: self.face_realizer,
@@ -256,7 +261,11 @@ impl<'emit, 'face> ChromeRowRenderServices<'emit, 'face> {
         if !self.measurement_mode.uses_concrete_font_geometry() {
             return fallback;
         }
-        DisplayRowFaceRealizer::new(&mut *self.font_metrics).row_metrics_for_face(face, fallback)
+        DisplayRowFaceRealizer::new(&mut *self.font_metrics).row_metrics_for_face(
+            face,
+            fallback,
+            self.overline_margin,
+        )
     }
 
     fn render_lisp_string_source_request(
@@ -267,6 +276,7 @@ impl<'emit, 'face> ChromeRowRenderServices<'emit, 'face> {
         let mut render_executor = DisplayRowRenderExecutor::new(
             &mut *self.font_metrics,
             self.measurement_mode,
+            self.overline_margin,
             self.face_resolver,
             display_host,
             &mut *self.face_ids,
@@ -287,6 +297,7 @@ impl<'emit, 'face> ChromeRowRenderServices<'emit, 'face> {
         let mut render_executor = DisplayRowRenderExecutor::new(
             &mut *self.font_metrics,
             self.measurement_mode,
+            self.overline_margin,
             self.face_resolver,
             None,
             &mut *self.face_ids,
@@ -821,6 +832,16 @@ impl<'face, 'params> WindowChromeRowsRenderRequest<'face, 'params> {
             }
 
             if kind == WindowChromeKind::ModeLine && params.mode_line_height > 0.0 {
+                // `measurement_pixels` walks use a growing body row grid whose
+                // count may exceed `display_text_rows`; they must stay
+                // synchronous-only (`PreserveReservedMetrics`) and never emit
+                // a mode-line row against `mode_line_display_row`. Assert before
+                // evaluating mode-line Lisp so any invariant violation fires
+                // without side effects.
+                debug_assert!(
+                    params.measurement_pixels.is_none(),
+                    "measurement_pixels walks must stay synchronous-only and emit no mode-line row"
+                );
                 let (chrome_tab_policy, status_line_symbol_values) = inputs_for_row(kind);
                 let window_bottom = regions
                     .bottom_divider
@@ -1347,7 +1368,9 @@ impl<'face> WindowChromeDisplayRowRequest<'face> {
 
 /// Plain-value cache of the most recent non-flow chrome outputs evaluated for
 /// each `(window, chrome kind)` during one logical frame attempt's retry
-/// passes. Values are rooted in the frame attempt's `ScratchGcRootScope`.
+/// Chrome outputs captured during converging passes and synchronous-query
+/// image-resolve retries. Each entry owns its `OwnedRoots` lease directly for
+/// the lifetime of this map, independent of any nested `ScratchGcRootScope`.
 #[derive(Default)]
 pub(crate) struct CapturedChromeOutputs {
     entries: rustc_hash::FxHashMap<
@@ -1355,7 +1378,10 @@ pub(crate) struct CapturedChromeOutputs {
             neomacs_display_protocol::types::DisplayWindowId,
             WindowChromeKind,
         ),
-        ModeLineDisplayOutput,
+        (
+            ModeLineDisplayOutput,
+            Option<neovm_core::emacs_core::owned_roots::OwnedRoots>,
+        ),
     >,
     captures: usize,
 }
@@ -1368,9 +1394,14 @@ impl CapturedChromeOutputs {
             WindowChromeKind,
         ),
         output: ModeLineDisplayOutput,
+        retainer: &neovm_core::emacs_core::owned_roots::OwnedRootRetainer,
     ) {
+        let roots = retainer.retain(
+            std::iter::once(output.value())
+                .chain(output.source_spans().iter().map(|span| span.source())),
+        );
         self.captures += 1;
-        self.entries.insert(key, output);
+        self.entries.insert(key, (output, roots));
     }
 
     pub(crate) fn get(
@@ -1380,7 +1411,7 @@ impl CapturedChromeOutputs {
             WindowChromeKind,
         ),
     ) -> Option<&ModeLineDisplayOutput> {
-        self.entries.get(key)
+        self.entries.get(key).map(|(output, _)| output)
     }
 
     pub(crate) const fn captures(&self) -> usize {
@@ -1392,6 +1423,13 @@ pub(crate) enum WindowChromeEvalMode<'a> {
     Converging {
         captured: Option<&'a mut CapturedChromeOutputs>,
     },
+    /// Replay a previously captured chrome output for `(window, kind)` if
+    /// present; otherwise evaluate once and retain it (with ledger-owned
+    /// `OwnedRoots`) so retry passes within the same synchronous layout query
+    /// do not re-evaluate `:eval` chrome Lisp.
+    ReplayOrCapture {
+        captured: &'a mut CapturedChromeOutputs,
+    },
     ExhaustionSnapshot {
         captured: &'a CapturedChromeOutputs,
     },
@@ -1402,6 +1440,9 @@ impl WindowChromeEvalMode<'_> {
         match self {
             Self::Converging { captured } => WindowChromeEvalMode::Converging {
                 captured: captured.as_deref_mut(),
+            },
+            Self::ReplayOrCapture { captured } => WindowChromeEvalMode::ReplayOrCapture {
+                captured: &mut **captured,
             },
             Self::ExhaustionSnapshot { captured } => {
                 WindowChromeEvalMode::ExhaustionSnapshot { captured }
@@ -1474,17 +1515,31 @@ impl<'state, 'services, 'face> WindowChromeRowsRenderState<'state, 'services, 'f
                 if !self.evaluator.has_mode_line_display_flow()
                     && let Some(captured) = captured.as_deref_mut()
                 {
-                    // Root the flattened string and every source span in the
-                    // enclosing frame-attempt ScratchGcRootScope so they
-                    // survive GC between converging retries and an eventual
-                    // ExhaustionSnapshot pass.
-                    neovm_core::emacs_core::eval::push_scratch_gc_root(output.value());
-                    for span in output.source_spans() {
-                        neovm_core::emacs_core::eval::push_scratch_gc_root(span.source());
-                    }
-                    captured.record(key, output.clone());
+                    let retainer = self.evaluator.owned_root_retainer();
+                    captured.record(key, output.clone(), &retainer);
                 }
                 output
+            }
+            WindowChromeEvalMode::ReplayOrCapture { captured } => {
+                if let Some(previous) = captured.get(&key) {
+                    self.pass_records.record_chrome_generated(window_id, false);
+                    previous.clone()
+                } else {
+                    let output = eval_status_line_format_output(
+                        self.evaluator,
+                        self.pass_records,
+                        kind,
+                        window_id,
+                        buffer_id,
+                        target_cols,
+                    )
+                    .unwrap_or_else(fallback);
+                    if !self.evaluator.has_mode_line_display_flow() {
+                        let retainer = self.evaluator.owned_root_retainer();
+                        captured.record(key, output.clone(), &retainer);
+                    }
+                    output
+                }
             }
             WindowChromeEvalMode::ExhaustionSnapshot { captured } => {
                 if let Some(previous) = captured.get(&key) {
@@ -2885,6 +2940,7 @@ pub(crate) fn window_chrome_row_height_for_face_at_scale(
         fallback_metrics.char_width(),
         fallback_metrics.ascent(),
         fallback_metrics.row_height(),
+        crate::types::OverlineMargin::GNU_DEFAULT,
     )
 }
 

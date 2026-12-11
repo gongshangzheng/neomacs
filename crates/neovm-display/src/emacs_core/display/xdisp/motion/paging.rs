@@ -57,7 +57,7 @@ impl From<WindowScrollUpdate> for ScrollPlan {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScrollAmount {
     Rows(i64),
     Page(i64),
@@ -86,8 +86,16 @@ impl ScrollAmount {
         match arg {
             None => Self::Page(direction),
             Some(value) if value.is_nil() => Self::Page(direction),
-            Some(value) if value == Value::symbol("-") => Self::Page(-direction),
-            Some(value) => Self::Rows(value.as_fixnum().unwrap_or(1).saturating_mul(direction)),
+            Some(value) if neovm_value::value::eq_value(&value, &Value::symbol("-")) => {
+                Self::Page(-direction)
+            }
+            // Mirror GNU `scroll_command` (`src/window.c:7011-7015`):
+            // `XFIXNUM (Fprefix_numeric_value (n)) * direction` so raw list
+            // prefixes like `'(4)` (`C-u C-v`) and `'(16)` scroll by 4 / 16
+            // lines rather than 1.
+            Some(value) => Self::Rows(
+                neovm_value::prefix::prefix_numeric_value(&value).saturating_mul(direction),
+            ),
         }
     }
 
@@ -207,13 +215,19 @@ impl RowMeasurer {
             .ok()
             .and_then(|pixels| pixels.checked_add(line_height.max(1)))
             .ok_or_else(|| failure("Scroll measurement exceeds the pixel address space"))?;
-        let start = self.backtrack(eval, origin, 0)?;
+        let mut start = self.backtrack(eval, origin, 0)?;
+        let mut prev_progress: Option<(LispCharPos1, usize, Option<LispCharPos1>)> = None;
+        let mut widened_to_begv = false;
         loop {
             let snapshot = self
                 .pixel_rows(eval, start, height)?
                 .ok_or_else(|| failure("Scroll row producer disappeared"))?;
             let rows = snapshot_text_rows(&snapshot);
             let accessible = self.accessible(eval)?;
+            let last_end = rows.last().and_then(|row| row.end_buffer_pos);
+            let cur_progress = (start, rows.len(), last_end);
+            let made_no_progress = prev_progress == Some(cur_progress);
+            prev_progress = Some(cur_progress);
             if let Some(index) =
                 snapshot_row_index_for_pos_or_truncated_line(&rows, origin, accessible.end_lisp())
             {
@@ -245,9 +259,41 @@ impl RowMeasurer {
                         })
                         .ok_or_else(|| failure("Scroll row has no source position"));
                 }
-            } else if rows.last().and_then(|row| row.end_buffer_pos) == Some(accessible.end_lisp())
-            {
-                return Err(failure("Scroll origin is outside measured source coverage"));
+            } else if last_end == Some(accessible.end_lisp()) || made_no_progress {
+                // Note: on huge buffers, widening a forward pixel query to BEGV
+                // and geometrically doubling `height` can lay out up to ~2x the
+                // buffer before settling; this path is only entered on
+                // unexpected coverage gaps.
+                if !widened_to_begv && start > accessible.start_lisp() {
+                    start = accessible.start_lisp();
+                    widened_to_begv = true;
+                    prev_progress = None;
+                    continue;
+                }
+                debug_assert!(
+                    false,
+                    "Scroll origin {:?} is outside measured source coverage (start={:?}, rows={}, last_end={:?})",
+                    origin,
+                    start,
+                    rows.len(),
+                    last_end,
+                );
+                tracing::error!(
+                    "Scroll origin {:?} is outside measured source coverage (start={:?}, rows={}, last_end={:?}); degrading without signalling",
+                    origin,
+                    start,
+                    rows.len(),
+                    last_end,
+                );
+                let fallback = rows
+                    .iter()
+                    .find(|row| row.start_buffer_pos.is_some_and(|s| s >= origin))
+                    .or_else(|| rows.last())
+                    .and_then(|row| row.start_buffer_pos)
+                    .unwrap_or_else(|| {
+                        origin.clamp(accessible.start_lisp(), accessible.end_lisp())
+                    });
+                return Ok(ScrollTarget::from_position(fallback, accessible.end_lisp()));
             }
             height = height
                 .checked_mul(2)
@@ -336,6 +382,19 @@ impl RowMeasurer {
         .ok_or_else(|| failure("Scroll measurement exceeds the pixel address space"))?;
         let mut budget_height = min_walk_budget;
         let mut chunks_rev: Vec<WindowDisplaySnapshot> = Vec::new();
+        let mut prev_progress: Option<(LispCharPos1, usize, Option<LispCharPos1>)> = None;
+        let mut widened_to_begv = false;
+
+        enum BackwardPixelOutcome {
+            Settled(ScrollTarget),
+            Extend {
+                missing: u64,
+                lines: usize,
+                can_chain: bool,
+            },
+            WidenToBegv,
+            GrowBudget,
+        }
 
         loop {
             let snapshot = self
@@ -344,6 +403,10 @@ impl RowMeasurer {
             let accessible = self.accessible(eval)?;
             let outcome = {
                 let rows = snapshot_text_rows(&snapshot);
+                let last_end = rows.last().and_then(|row| row.end_buffer_pos);
+                let cur_progress = (start, rows.len(), last_end);
+                let made_no_progress = prev_progress == Some(cur_progress);
+                prev_progress = Some(cur_progress);
                 if let Some(index) = snapshot_row_index_for_pos_or_truncated_line(
                     &rows,
                     stop_pos,
@@ -367,7 +430,11 @@ impl RowMeasurer {
                             && eval.edit.buffers.get(self.buffer).is_some_and(|buffer| {
                                 is_clean_line_boundary(buffer, start, accessible)
                             });
-                        Err(Some((missing, lines, can_chain)))
+                        BackwardPixelOutcome::Extend {
+                            missing,
+                            lines,
+                            can_chain,
+                        }
                     } else {
                         let mut target = rows.iter().rposition(|row| row.y <= goal).unwrap_or(0);
                         // GNU rounds a backwards page to the nearer boundary if
@@ -387,23 +454,61 @@ impl RowMeasurer {
                                 ScrollTarget::from_position(position, accessible.end_lisp())
                             })
                             .ok_or_else(|| failure("Scroll row has no source position"))?;
-                        Ok(scroll_target)
+                        BackwardPixelOutcome::Settled(scroll_target)
                     }
-                } else if rows.last().and_then(|row| row.end_buffer_pos)
-                    == Some(accessible.end_lisp())
-                {
-                    return Err(failure("Scroll origin is outside measured source coverage"));
+                } else if last_end == Some(accessible.end_lisp()) || made_no_progress {
+                    if !widened_to_begv && start > accessible.start_lisp() {
+                        BackwardPixelOutcome::WidenToBegv
+                    } else {
+                        debug_assert!(
+                            false,
+                            "Backward scroll origin {:?} is outside measured source coverage (start={:?}, rows={})",
+                            stop_pos,
+                            start,
+                            rows.len(),
+                        );
+                        tracing::error!(
+                            "Backward scroll origin {:?} is outside measured source coverage (start={:?}, rows={}); degrading without signalling",
+                            stop_pos,
+                            start,
+                            rows.len(),
+                        );
+                        let fallback = rows
+                            .iter()
+                            .find(|row| row.start_buffer_pos.is_some_and(|s| s >= stop_pos))
+                            .or_else(|| rows.first())
+                            .and_then(|row| row.start_buffer_pos)
+                            .unwrap_or_else(|| {
+                                stop_pos.clamp(accessible.start_lisp(), accessible.end_lisp())
+                            });
+                        BackwardPixelOutcome::Settled(ScrollTarget::from_position(
+                            fallback,
+                            accessible.end_lisp(),
+                        ))
+                    }
                 } else {
-                    Err(None)
+                    BackwardPixelOutcome::GrowBudget
                 }
             };
             match outcome {
-                Ok(scroll_target) => {
+                BackwardPixelOutcome::Settled(scroll_target) => {
                     chunks_rev.push(snapshot);
                     chunks_rev.reverse();
                     return Ok((scroll_target, chunks_rev));
                 }
-                Err(Some((missing, lines, can_chain))) => {
+                BackwardPixelOutcome::WidenToBegv => {
+                    chunks_rev.clear();
+                    start = accessible.start_lisp();
+                    backtracked_lines = 1;
+                    widened_to_begv = true;
+                    prev_progress = None;
+                    continue;
+                }
+                BackwardPixelOutcome::Extend {
+                    missing,
+                    lines,
+                    can_chain,
+                } => {
                     let extra_budget = cols.map(|c| lines.saturating_mul(c).max(c));
                     if can_chain {
                         // Keep this measured chunk and advance `stop_pos` to
@@ -436,7 +541,7 @@ impl RowMeasurer {
                     }
                     continue;
                 }
-                Err(None) => {}
+                BackwardPixelOutcome::GrowBudget => {}
             }
             // The backtracked region exceeded `budget_height` (e.g. heavily
             // wrapped lines or tall images). If we backed up multiple lines,
@@ -1211,7 +1316,14 @@ fn finish_eob_scroll_check(
     accessible_end: LispCharPos1,
     end_rows: &SnapshotTextRows<'_>,
 ) -> Result<Option<ScrollPlan>, Flow> {
-    if let Some((first, last)) = end_rows.first().zip(end_rows.last())
+    let first = end_rows.first();
+    let last_visible = first.and_then(|first| {
+        end_rows
+            .iter()
+            .take_while(|row| row.y - first.y - hidden_top < height)
+            .last()
+    });
+    if let Some((first, last)) = first.zip(last_visible)
         && last.end_buffer_pos == Some(accessible_end)
     {
         let top = last.y - first.y - hidden_top;
@@ -1463,9 +1575,18 @@ pub(super) fn build_spliced_carried_snapshot<'a>(
     rows: impl IntoIterator<Item = (&'a WindowDisplaySnapshot, &'a DisplayRowSnapshot, i64)>,
 ) -> WindowDisplaySnapshot {
     let mut spliced_rows = Vec::new();
+    let mut spliced_body_rows = Vec::new();
     let mut spliced_points = Vec::new();
+    let mut spliced_strings: Vec<neovm_value::tagged::transport::SharedRoot> = Vec::new();
+    let mut spliced_string_glyphs: Vec<crate::window::PresentedDisplayStringGlyph> = Vec::new();
+    let mut string_index_remap: std::collections::HashMap<(usize, u32), u32> =
+        std::collections::HashMap::new();
     let mut last_eob_motion = base.eob_overlay_motion;
     let mut content_kind = base.content_kind;
+    let mut combined_display_when: Option<crate::window::SnapshotDisplayWhenStatus> = None;
+    let mut full_points_start: Option<i64> = None;
+    let plain_top_chrome = base.header_line_height == 0 && base.tab_line_height == 0;
+    let preserve_regions = base.regions_materialized && plain_top_chrome;
     for (idx, (source_snap, row, top)) in rows.into_iter().enumerate() {
         let new_row_idx = idx as i64;
         let dy = top.saturating_sub(row.y);
@@ -1473,31 +1594,123 @@ pub(super) fn build_spliced_carried_snapshot<'a>(
         cloned_row.row = new_row_idx;
         cloned_row.y = top;
         spliced_rows.push(cloned_row);
+        if preserve_regions {
+            spliced_body_rows.push(crate::window::PresentedBodyRowSnapshot {
+                output_row: new_row_idx,
+                body_row: new_row_idx,
+                body_y: top,
+            });
+        }
         content_kind = content_kind.combine_for_splice(source_snap.content_kind);
-        if content_kind.has_points() {
+        combined_display_when = Some(match combined_display_when {
+            Some(prev) => prev.combine_for_splice(source_snap.display_when_status),
+            None => source_snap.display_when_status,
+        });
+        if source_snap.row_has_points(row.row) {
+            if full_points_start.is_none() {
+                full_points_start = Some(new_row_idx);
+            }
             for mut pt in source_snap.iter_row_points(row.row) {
                 pt.row = new_row_idx;
                 pt.y = pt.y.saturating_add(dy);
                 spliced_points.push(pt);
             }
+            if !source_snap.display_strings.is_empty() {
+                let glyphs = source_snap.display_strings.glyphs();
+                let start = glyphs.partition_point(|g| g.row < row.row);
+                let source_key = source_snap as *const WindowDisplaySnapshot as usize;
+                let source_strings = source_snap.display_strings.strings();
+                for glyph in &glyphs[start..] {
+                    if glyph.row != row.row {
+                        break;
+                    }
+                    let new_string_index = if let Some(&mapped) =
+                        string_index_remap.get(&(source_key, glyph.string_index))
+                    {
+                        mapped
+                    } else if let Some(root) = source_strings.get(glyph.string_index as usize)
+                        && let Ok(mapped) = u32::try_from(spliced_strings.len())
+                    {
+                        spliced_strings.push(root.clone());
+                        string_index_remap.insert((source_key, glyph.string_index), mapped);
+                        mapped
+                    } else {
+                        continue;
+                    };
+                    spliced_string_glyphs.push(crate::window::PresentedDisplayStringGlyph {
+                        row: new_row_idx,
+                        x: glyph.x,
+                        col: glyph.col,
+                        buffer_pos: glyph.buffer_pos,
+                        string_index: new_string_index,
+                        charpos: glyph.charpos,
+                    });
+                }
+            }
+        } else {
+            // Only a contiguous suffix of rows with complete points can be
+            // indexed via `full_points_from_row`.
+            full_points_start = None;
+            spliced_points.clear();
+            spliced_strings.clear();
+            spliced_string_glyphs.clear();
+            string_index_remap.clear();
         }
         last_eob_motion = source_snap.eob_overlay_motion;
     }
-    if content_kind.has_points() {
+    let full_points_from_row = if content_kind.has_points() {
         spliced_points.sort_by_key(|pt| pt.buffer_pos);
+        None
+    } else if full_points_start.is_some() {
+        spliced_points.sort_by_key(|pt| pt.buffer_pos);
+        full_points_start
     } else {
         spliced_points.clear();
-    }
+        spliced_string_glyphs.clear();
+        None
+    };
+    let display_strings = if spliced_string_glyphs.is_empty() {
+        crate::window::PresentedWindowDisplayStrings::default()
+    } else {
+        crate::window::PresentedWindowDisplayStrings::new(spliced_strings, spliced_string_glyphs)
+    };
     WindowDisplaySnapshot {
         window_id,
         content_kind,
+        cell_origin: base.cell_origin,
+        regions: if preserve_regions {
+            base.regions
+        } else {
+            crate::window::PresentedWindowRegions::default()
+        },
+        regions_materialized: preserve_regions,
+        body_rows: spliced_body_rows,
         text_area_left_offset: base.text_area_left_offset,
+        mode_line_height: if preserve_regions {
+            base.mode_line_height
+        } else {
+            0
+        },
+        header_line_height: if preserve_regions {
+            base.header_line_height
+        } else {
+            0
+        },
+        tab_line_height: if preserve_regions {
+            base.tab_line_height
+        } else {
+            0
+        },
         points: spliced_points,
         rows: spliced_rows,
         eob_overlay_motion: last_eob_motion,
+        trailing_newline_ascent: base.trailing_newline_ascent,
         line_number_cols: base.line_number_cols,
         line_number_row_capacity: base.line_number_row_capacity,
         buffer_modiff: base.buffer_modiff,
+        display_when_status: combined_display_when.unwrap_or_default(),
+        display_strings,
+        full_points_from_row,
         ..WindowDisplaySnapshot::default()
     }
 }
@@ -1784,8 +1997,15 @@ fn resolve_candidate_point_from_spliced_snapshots(
             let entry = &entries[idx];
             entry.top >= margin && entry.top + entry.row.height <= height - margin
         });
+        let carried_prefix = (!entries.is_empty()).then(|| {
+            build_spliced_carried_snapshot(
+                window_id,
+                snapshot,
+                entries.iter().map(|e| (e.snapshot, e.row, e.top)),
+            )
+        });
         if point_in_known_visible && preserve != PreservePoint::Always {
-            return Some((CandidatePointResolution::Resolved(point), None));
+            return Some((CandidatePointResolution::Resolved(point), carried_prefix));
         }
         // Only decide without measuring the newly exposed bottom strip when
         // `point` cannot possibly land inside that unmeasured strip.
@@ -1810,14 +2030,14 @@ fn resolve_candidate_point_from_spliced_snapshots(
                 .unwrap_or(first);
             return Some((
                 resolve_goal_x_candidate(target.snapshot, target.row, target.top, goal.x),
-                None,
+                carried_prefix,
             ));
         }
         if point < new_start || delta >= 0 {
             return first
                 .row
                 .start_buffer_pos
-                .map(|pos| (CandidatePointResolution::Resolved(pos), None));
+                .map(|pos| (CandidatePointResolution::Resolved(pos), carried_prefix));
         }
         return None;
     }
@@ -1912,12 +2132,16 @@ fn resolve_candidate_point_from_spliced_snapshots(
         return None;
     }
     let current_base_y = rows[0].y;
+    let mut lookahead_rows = Vec::new();
     for row in rows.iter() {
         let top = exposed_height.saturating_add(row.y - current_base_y);
-        if top >= height {
+        if top < height {
+            entries.push(CandidateRow { row, top, snapshot });
+        } else if lookahead_rows.len() < 2 {
+            lookahead_rows.push(CandidateRow { row, top, snapshot });
+        } else {
             break;
         }
-        entries.push(CandidateRow { row, top, snapshot });
     }
     let last = entries.last()?;
     if last.top + last.row.height < height && last.row.end_buffer_pos != Some(accessible.end_lisp())
@@ -1927,7 +2151,10 @@ fn resolve_candidate_point_from_spliced_snapshots(
     let carried = build_spliced_carried_snapshot(
         window_id,
         snapshot,
-        entries.iter().map(|e| (e.snapshot, e.row, e.top)),
+        entries
+            .iter()
+            .chain(lookahead_rows.iter())
+            .map(|e| (e.snapshot, e.row, e.top)),
     );
     Some((
         select_candidate_point(
@@ -2128,5 +2355,174 @@ fn select_candidate_point(
         CandidatePointResolution::Resolved(
             entries[last_idx].row.start_buffer_pos.expect("source row"),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ScrollAmount;
+    use neovm_value::value::Value;
+
+    #[test]
+    fn scroll_amount_from_argument_matches_gnu_prefix_numeric_value() {
+        let _eval = crate::test_utils::unit_context();
+        assert_eq!(ScrollAmount::from_argument(None, 1), ScrollAmount::Page(1));
+        assert_eq!(
+            ScrollAmount::from_argument(Some(Value::NIL), 1),
+            ScrollAmount::Page(1)
+        );
+        assert_eq!(
+            ScrollAmount::from_argument(Some(Value::symbol("-")), 1),
+            ScrollAmount::Page(-1)
+        );
+        assert_eq!(
+            ScrollAmount::from_argument(Some(Value::symbol("-")), -1),
+            ScrollAmount::Page(1)
+        );
+        let uninterned_minus = Value::from_sym_id(neovm_value::intern::make_uninterned_symbol("-"));
+        assert_eq!(
+            ScrollAmount::from_argument(Some(uninterned_minus), 1),
+            ScrollAmount::Rows(1)
+        );
+        assert_eq!(
+            ScrollAmount::from_argument(Some(Value::list(vec![Value::fixnum(4)])), 1),
+            ScrollAmount::Rows(4)
+        );
+        assert_eq!(
+            ScrollAmount::from_argument(Some(Value::list(vec![Value::fixnum(16)])), -1),
+            ScrollAmount::Rows(-16)
+        );
+        assert_eq!(
+            ScrollAmount::from_argument(Some(Value::list(vec![Value::fixnum(-4)])), 1),
+            ScrollAmount::Rows(-4)
+        );
+        assert_eq!(
+            ScrollAmount::from_argument(Some(Value::fixnum(-4)), -1),
+            ScrollAmount::Rows(4)
+        );
+        assert_eq!(
+            ScrollAmount::from_argument(Some(Value::list(vec![Value::symbol("foo")])), 1),
+            ScrollAmount::Rows(1)
+        );
+    }
+
+    #[test]
+    fn build_spliced_carried_snapshot_preserves_regions_and_remaps_display_strings() {
+        let eval = crate::test_utils::unit_context();
+        let hint_a = Value::string(": HintA");
+        let hint_b = Value::string(": HintB");
+        let shared = unsafe { eval.share_values(&[hint_a, hint_b]) }.expect("share strings");
+        let wid = crate::window::WindowId(42);
+        let row_a = crate::window::DisplayRowSnapshot {
+            row: 2,
+            y: 34,
+            height: 17,
+            extra_line_spacing: 0,
+            start_x: 0,
+            start_col: 0,
+            end_x: 80,
+            end_col: 10,
+            start_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(10)),
+            end_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(20)),
+            end_source: crate::window::DisplayRowEndSource::Buffer,
+            leading_skip: crate::window::DisplayRowLeadingSkip::None,
+            truncated_end_buffer_pos: None,
+            fringe: Default::default(),
+        };
+        let row_b = crate::window::DisplayRowSnapshot {
+            row: 0,
+            y: 0,
+            height: 17,
+            extra_line_spacing: 0,
+            start_x: 0,
+            start_col: 0,
+            end_x: 80,
+            end_col: 10,
+            start_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(21)),
+            end_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(30)),
+            end_source: crate::window::DisplayRowEndSource::Buffer,
+            leading_skip: crate::window::DisplayRowLeadingSkip::None,
+            truncated_end_buffer_pos: None,
+            fringe: Default::default(),
+        };
+        let pt_a = crate::window::DisplayPointSnapshot {
+            role: crate::window::DisplayPointRole::OverlayString,
+            buffer_pos: neovm_edit::buffer::LispCharPos1::new(15),
+            x: 40,
+            y: 34,
+            width: 8,
+            height: 17,
+            row: 2,
+            col: 5,
+        };
+        let pt_b = crate::window::DisplayPointSnapshot {
+            role: crate::window::DisplayPointRole::OverlayString,
+            buffer_pos: neovm_edit::buffer::LispCharPos1::new(25),
+            x: 24,
+            y: 0,
+            width: 8,
+            height: 17,
+            row: 0,
+            col: 3,
+        };
+        let snap_a = crate::window::WindowDisplaySnapshot {
+            window_id: wid,
+            regions_materialized: true,
+            points: vec![pt_a],
+            rows: vec![row_a.clone()],
+            display_strings: crate::window::PresentedWindowDisplayStrings::new(
+                vec![shared[0].clone()],
+                vec![crate::window::PresentedDisplayStringGlyph {
+                    row: 2,
+                    x: 40,
+                    col: 5,
+                    buffer_pos: neovm_edit::buffer::LispCharPos1::new(15),
+                    string_index: 0,
+                    charpos: 2,
+                }],
+            ),
+            ..crate::window::WindowDisplaySnapshot::default()
+        };
+        let snap_b = crate::window::WindowDisplaySnapshot {
+            window_id: wid,
+            regions_materialized: true,
+            points: vec![pt_b],
+            rows: vec![row_b.clone()],
+            display_strings: crate::window::PresentedWindowDisplayStrings::new(
+                vec![shared[1].clone()],
+                vec![crate::window::PresentedDisplayStringGlyph {
+                    row: 0,
+                    x: 24,
+                    col: 3,
+                    buffer_pos: neovm_edit::buffer::LispCharPos1::new(25),
+                    string_index: 0,
+                    charpos: 4,
+                }],
+            ),
+            ..crate::window::WindowDisplaySnapshot::default()
+        };
+
+        let spliced = super::build_spliced_carried_snapshot(
+            wid,
+            &snap_a,
+            [(&snap_a, &row_a, 0), (&snap_b, &row_b, 17)],
+        );
+        assert!(
+            spliced.regions_materialized,
+            "spliced carried snapshot must keep regions_materialized even with display_strings"
+        );
+        assert_eq!(spliced.body_rows.len(), 2);
+        let (root_a, cp_a) = spliced
+            .display_strings
+            .lookup(0, 40, 5, neovm_edit::buffer::LispCharPos1::new(15))
+            .expect("remapped row 0 overlay string");
+        assert_eq!(eval.materialize(root_a).expect("mat a").value(), hint_a);
+        assert_eq!(cp_a, 2);
+        let (root_b, cp_b) = spliced
+            .display_strings
+            .lookup(1, 24, 3, neovm_edit::buffer::LispCharPos1::new(25))
+            .expect("remapped row 1 overlay string");
+        assert_eq!(eval.materialize(root_b).expect("mat b").value(), hint_b);
+        assert_eq!(cp_b, 4);
     }
 }

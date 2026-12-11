@@ -129,15 +129,18 @@ pub(crate) struct DisplayRowLayout {
 impl DisplayRowLayout {
     /// The pixel-calc context for evaluating `spec`, with any `(image …)`
     /// operands it contains resolved to real pixel sizes.
-    fn pixel_calc_for_space_spec(&self, spec: &neovm_core::emacs_core::Value) -> PixelCalcContext {
+    fn pixel_calc_for_space_spec(
+        &self,
+        spec: &neovm_core::emacs_core::Value,
+        font: &neomacs_display_protocol::ImageFaceFont,
+    ) -> PixelCalcContext {
         let Some(inputs) = self.space_image_params.as_ref() else {
+            // Non-window rows have no image catalog and require no image lookup.
             return self.pixel_calc.clone();
         };
-        let sizes =
-            crate::display_pixel_calc::PixelCalcImageSizes::resolve_for_space_spec(spec, inputs);
-        if sizes.is_empty() {
-            return self.pixel_calc.clone();
-        }
+        let sizes = crate::display_pixel_calc::PixelCalcImageSizes::resolve_for_space_spec(
+            spec, inputs, font,
+        );
         let mut pixel_calc = self.pixel_calc.clone();
         pixel_calc.image_sizes = sizes;
         pixel_calc
@@ -178,8 +181,12 @@ impl DisplayRowVerticalMetrics {
     fn with_vertical_offset(self, offset_px: f32) -> Self {
         let ascent = self.ascent_px.max(0.0).min(self.height_px.max(0.0));
         let descent = (self.height_px - ascent).max(0.0);
-        let shifted_ascent = (ascent - offset_px).max(0.0);
-        let shifted_descent = (descent + offset_px).max(0.0);
+        // GNU `take_vertical_position_into_account` (`src/xdisp.c:32363-32376`)
+        // enlarges only the displaced side and retains the opposite extent,
+        // matching `display_row_visible_content_metrics_opt` and
+        // `OmittedVisibleExtents::record_metrics`.
+        let shifted_ascent = ascent - offset_px.min(0.0);
+        let shifted_descent = descent + offset_px.max(0.0);
         Self::new(shifted_ascent + shifted_descent, shifted_ascent)
     }
 
@@ -589,6 +596,16 @@ impl FixedTerminalCellAdvances {
 }
 
 pub(crate) trait DisplayGlyphMeasurer {
+    /// Opened font of the current display iterator face for image operands.
+    fn face_image_font_context(
+        &mut self,
+        _face_id: FaceId,
+    ) -> Result<neomacs_display_protocol::ImageFaceFont, crate::font::metrics::ImageFontUnavailable>
+    {
+        // Fontless test/terminal measurers cannot certify an editor image font.
+        Err(crate::font::metrics::ImageFontUnavailable::MissingService)
+    }
+
     fn glyph_advance_px(
         &mut self,
         ch: char,
@@ -631,10 +648,36 @@ pub(crate) trait DisplayGlyphMeasurer {
     }
 
     /// Global metrics of the face's primary font, independent of which font
-    /// would cover a concrete character.  GNU uses these for stretch glyphs
-    /// produced by `(space-width ...)`.
+    /// would cover a concrete character.
     fn face_vertical_metrics_px(&mut self, _face_id: FaceId) -> Option<DisplayRowVerticalMetrics> {
         None
+    }
+
+    /// Decorated vertical metrics of the face's primary font for a stretched
+    /// `(space-width FACTOR)` space glyph, including `:box` and `overline-margin`
+    /// (GNU `gui_produce_glyphs`, `src/xdisp.c:33711-33739`).
+    fn space_width_vertical_metrics_px(
+        &mut self,
+        face_id: FaceId,
+    ) -> Option<DisplayRowVerticalMetrics> {
+        self.face_vertical_metrics_px(face_id)
+    }
+
+    /// Capture `(space_width, undecorated_vertical, space_width_vertical)` in a
+    /// single font lookup per face for `RowProgram` measurement capture.
+    fn face_capture_metrics_px(
+        &mut self,
+        face_id: FaceId,
+    ) -> (
+        Option<f32>,
+        Option<DisplayRowVerticalMetrics>,
+        Option<DisplayRowVerticalMetrics>,
+    ) {
+        (
+            self.face_space_width_px(face_id),
+            self.face_vertical_metrics_px(face_id),
+            self.space_width_vertical_metrics_px(face_id),
+        )
     }
 
     /// The face primary font's space advance.  This deliberately differs
@@ -649,6 +692,18 @@ pub(crate) trait DisplayGlyphMeasurer {
     /// happens; callers must exhaustively choose pixels or terminal cells.
     fn display_geometry_backend(&self) -> DisplayGeometryBackend {
         DisplayGeometryBackend::WindowSystemPixels
+    }
+
+    /// Whether printable-ASCII (`0x20..0x7f`) independent runs resolve every
+    /// character identically via [`Self::glyph_advance_px`] without calling
+    /// [`Self::text_run_advances_px`].
+    ///
+    /// Returns `false` by default so mock measurers returning custom measured
+    /// run plans preserve their test overrides; [`DisplayRowGlyphMeasurer`]
+    /// returns `true` because `for_mixed_text` always classifies printable
+    /// ASCII as `OrdinaryChar` and calls `glyph_advance_for_face`.
+    fn printable_ascii_uses_per_char_advances(&self) -> bool {
+        false
     }
 
     fn text_run_advances_px(
@@ -1663,6 +1718,44 @@ impl DisplayRowGlyphSlot {
         &self,
     ) -> Option<neovm_core::window::LogicalCursorDimensions> {
         self.selected_primitive_dimensions
+    }
+
+    /// Per-glyph height for an overlay-string hit box (GNU `dispnew.c:6413`:
+    /// `glyph->ascent + glyph->descent`), falling back to `fallback_height`
+    /// when no concrete glyph primitive was measured. Shared by canonical
+    /// layout (`overlay_string.rs`) and offscreen row programs (`program.rs`).
+    pub(crate) fn overlay_glyph_height(&self, fallback_height: f32) -> f32 {
+        self.selected_primitive_dimensions
+            .map_or(fallback_height, |dims| dims.height as f32)
+    }
+
+    /// Resolve `(string_index, charpos)` for an overlay-string glyph slot.
+    /// When `fixed_root_source` is `Some((expected_source_id, string_index))`,
+    /// matches only slots emitted by that root source; when `None` (offscreen
+    /// prepared rows), derives `string_index = source_id - 1`.
+    pub(crate) fn overlay_string_glyph_pos(
+        &self,
+        fixed_root_source: Option<(u64, u32)>,
+    ) -> Option<crate::window_output::DisplayStringGlyphPos> {
+        let DisplaySourcePosition::LispString {
+            source_id,
+            char_index,
+            ..
+        } = &self.source
+        else {
+            return None;
+        };
+        let charpos = u32::try_from(*char_index).ok()?;
+        let string_index = match fixed_root_source {
+            Some((expected_source_id, string_index)) => {
+                (source_id.get() == expected_source_id).then_some(string_index)?
+            }
+            None => u32::try_from(source_id.get()).ok()?.checked_sub(1)?,
+        };
+        Some(crate::window_output::DisplayStringGlyphPos::new(
+            string_index,
+            charpos,
+        ))
     }
 
     pub(crate) fn text_glyph_offset(&self) -> Option<usize> {
@@ -2817,17 +2910,30 @@ impl<'layout, 'row, 'measurer> DisplayRowProgressWriter<'layout, 'row, 'measurer
         let glyph_start = self.area_len();
         let slot_start = slots.len();
         let face_id = self.writer.face_id(face);
-        // Geometry-only measurement mode (GNU `it->glyph_row == NULL`,
-        // `src/xdisp.c:10134`, `src/term.c:1631`): printable-ASCII independent
-        // runs use per-char cached font metrics directly, avoiding the
-        // `text_run_measurement` Vec allocations.
-        let printable_ascii_independent = self.content_kind.omits_glyph_rows()
-            && matches!(clustering, DisplayTextClustering::Independent)
-            && text.as_bytes().iter().all(|&b| (0x20..0x7f).contains(&b));
-        let measurement = if printable_ascii_independent {
+        // Printable-ASCII (`0x20..0x7f`) runs contain no complex scripts,
+        // combining marks, or grapheme clusters, so `for_mixed_text` always
+        // resolves every character as `OrdinaryChar` via per-char font metrics
+        // regardless of `clustering`. Skip `measurement_spans` and its
+        // temporary `Vec` allocations whenever `omits_glyph_rows()` is set on
+        // an independent run, or whenever the measurer certifies per-char
+        // parity.
+        let printable_ascii = text.as_bytes().iter().all(|&b| (0x20..0x7f).contains(&b));
+        let printable_ascii_independent =
+            printable_ascii && matches!(clustering, DisplayTextClustering::Independent);
+        let use_per_char_ascii = (self.content_kind.omits_glyph_rows()
+            && printable_ascii_independent)
+            || (printable_ascii
+                && self
+                    .writer
+                    .glyph_measurer
+                    .as_deref()
+                    .is_some_and(DisplayGlyphMeasurer::printable_ascii_uses_per_char_advances));
+        let measurement = if let Some(explicit) = self.text_run_measurement.clone() {
+            explicit
+        } else if use_per_char_ascii {
             DisplayTextRunMeasurement::PerChar
         } else {
-            self.text_run_measurement(text, face_id)
+            self.writer.text_run_measurement(text, face_id)
         };
         // An explicit or supplied measured plan remains authoritative. Query
         // a pure capability once for an unmeasured item, never per character.
@@ -2958,7 +3064,15 @@ impl<'layout, 'row, 'measurer> DisplayRowProgressWriter<'layout, 'row, 'measurer
                     self.writer
                         .glyph_measurer
                         .as_deref_mut()
+                        .and_then(|measurer| measurer.space_width_vertical_metrics_px(face_id))
+                });
+                let raise_reference_height = item_layout.raise.and_then(|_| {
+                    self.writer
+                        .glyph_measurer
+                        .as_deref_mut()
                         .and_then(|measurer| measurer.face_vertical_metrics_px(face_id))
+                        .map(|m| m.height_px)
+                        .filter(|h| *h > 0.0)
                 });
                 let face_fallback_vertical = self
                     .writer
@@ -3017,9 +3131,8 @@ impl<'layout, 'row, 'measurer> DisplayRowProgressWriter<'layout, 'row, 'measurer
                             .as_deref_mut()
                             .and_then(|measurer| measurer.glyph_vertical_metrics_px(ch, face_id))
                     };
-                    let ref_h = glyph_vertical
-                        .map(|m| m.height_px)
-                        .filter(|h| *h > 0.0)
+                    let ref_h = raise_reference_height
+                        .or_else(|| glyph_vertical.map(|m| m.height_px).filter(|h| *h > 0.0))
                         .unwrap_or(self.writer.layout.height_px);
                     let offset = item_layout.vertical_offset_px(ref_h);
                     if let Some(vmetrics) = glyph_vertical {
@@ -3095,6 +3208,18 @@ impl<'layout, 'row, 'measurer> DisplayRowProgressWriter<'layout, 'row, 'measurer
         }
         let glyph_pointer_appearance =
             pointer_appearance.and_then(|appearance| appearance.glyph_metadata());
+        let reserve_hint = if printable_ascii {
+            let char_w = self.writer.layout.char_width_px.max(1.0);
+            let max_fit = ((self.max_x_px - self.position.x_px).max(0.0) / char_w).ceil() as usize;
+            text.len().min(max_fit.saturating_add(1))
+        } else {
+            0
+        };
+        if reserve_hint > 0 {
+            let area_index = self.writer.area_index();
+            self.writer.row.glyphs[area_index].reserve(reserve_hint);
+            slots.reserve(reserve_hint);
+        }
         let mut pointer_metadata = None;
         let mut resolved_source_mapping = None;
         let mut status = DisplayRowAppendStatus::Complete;
@@ -3162,8 +3287,10 @@ impl<'layout, 'row, 'measurer> DisplayRowProgressWriter<'layout, 'row, 'measurer
                 pointer_metadata = self.writer.row.intern_pointer_appearance(appearance);
             }
             let area_index = self.writer.area_index();
-            for glyph in &mut self.writer.row.glyphs[area_index][before_len..] {
-                glyph.pointer_appearance = pointer_metadata;
+            if pointer_metadata.is_some() {
+                for glyph in &mut self.writer.row.glyphs[area_index][before_len..] {
+                    glyph.pointer_appearance = pointer_metadata;
+                }
             }
             let written = pending_metrics.finish(
                 &self.writer.row.glyphs[self.writer.area_index()],
@@ -3580,7 +3707,16 @@ impl<'layout, 'row, 'measurer> DisplayRowWriter<'layout, 'row, 'measurer> {
             return;
         }
         let source_mapping = source_mapping.resolve(span, self.row);
-        let measurement = self.text_run_measurement(text, face_id);
+        let use_per_char_ascii = text.as_bytes().iter().all(|&b| (0x20..0x7f).contains(&b))
+            && self
+                .glyph_measurer
+                .as_deref()
+                .is_some_and(DisplayGlyphMeasurer::printable_ascii_uses_per_char_advances);
+        let measurement = if use_per_char_ascii {
+            DisplayTextRunMeasurement::PerChar
+        } else {
+            self.text_run_measurement(text, face_id)
+        };
         let mut byte_offset = 0usize;
         for (char_offset, ch) in text.chars().enumerate() {
             let char_state = match clustering {
@@ -3841,49 +3977,72 @@ impl<'layout, 'row, 'measurer> DisplayRowWriter<'layout, 'row, 'measurer> {
         face_id: FaceId,
         item_layout: DisplayItemLayout,
     ) {
-        let geometry_backend = self
-            .glyph_measurer
-            .as_deref()
-            .map(DisplayGlyphMeasurer::display_geometry_backend)
-            .unwrap_or(DisplayGeometryBackend::WindowSystemPixels);
-        let applied_space_width = match geometry_backend {
-            DisplayGeometryBackend::TerminalCells => None,
-            DisplayGeometryBackend::WindowSystemPixels => item_layout.space_width,
-        };
-        let face_space_width = applied_space_width.and_then(|_| {
-            self.glyph_measurer
-                .as_deref_mut()
-                .and_then(|measurer| measurer.face_space_width_px(face_id))
-                .filter(|width| width.is_finite() && *width > 0.0)
-        });
-        let face_vertical_metrics = applied_space_width.and_then(|_| {
-            self.glyph_measurer
-                .as_deref_mut()
-                .and_then(|measurer| measurer.face_vertical_metrics_px(face_id))
-        });
         let area_index = self.area_index();
-        for glyph in &mut self.row.glyphs[area_index][before_len..] {
-            if matches!(glyph.glyph_type, GlyphType::Char { ch: ' ' }) {
-                // GNU xdisp turns a space carrying `(space-width FACTOR)`
-                // into a stretch glyph.  Its width and vertical box come
-                // from the face's PRIMARY font, not from the fallback font
-                // that happens to cover U+0020.
-                if applied_space_width.is_some() {
-                    glyph.glyph_type = GlyphType::Stretch { width_cols: 1 };
-                    let natural_width = face_space_width.unwrap_or(glyph.pixel_width);
-                    glyph.pixel_width = item_layout.horizontal_advance_px(' ', natural_width);
-                    if let Some(metrics) = face_vertical_metrics {
-                        glyph.pixel_height = metrics.height_px;
-                        glyph.pixel_ascent = metrics.ascent_px;
+        if item_layout.raise.is_some()
+            || item_layout.height.is_some()
+            || item_layout.space_width.is_some()
+        {
+            let geometry_backend = self
+                .glyph_measurer
+                .as_deref()
+                .map(DisplayGlyphMeasurer::display_geometry_backend)
+                .unwrap_or(DisplayGeometryBackend::WindowSystemPixels);
+            let applied_space_width = match geometry_backend {
+                DisplayGeometryBackend::TerminalCells => None,
+                DisplayGeometryBackend::WindowSystemPixels => item_layout.space_width,
+            };
+            let face_space_width = applied_space_width.and_then(|_| {
+                self.glyph_measurer
+                    .as_deref_mut()
+                    .and_then(|measurer| measurer.face_space_width_px(face_id))
+                    .filter(|width| width.is_finite() && *width > 0.0)
+            });
+            let face_vertical_metrics = applied_space_width.and_then(|_| {
+                self.glyph_measurer
+                    .as_deref_mut()
+                    .and_then(|measurer| measurer.space_width_vertical_metrics_px(face_id))
+            });
+            // GNU `handle_single_display_spec` (`src/xdisp.c:6325-6328`) computes
+            // `(raise FACTOR)` against the face's primary font height, before
+            // `:box` or `overline-margin` are added to `it->ascent`.
+            let raise_reference_height = item_layout.raise.and_then(|_| {
+                self.glyph_measurer
+                    .as_deref_mut()
+                    .and_then(|measurer| measurer.face_vertical_metrics_px(face_id))
+                    .map(|m| m.height_px)
+                    .filter(|h| *h > 0.0)
+            });
+            for glyph in &mut self.row.glyphs[area_index][before_len..] {
+                if matches!(glyph.glyph_type, GlyphType::Char { ch: ' ' }) {
+                    // GNU xdisp turns a space carrying `(space-width FACTOR)`
+                    // into a stretch glyph.  Its width and vertical box come
+                    // from the face's PRIMARY font, not from the fallback font
+                    // that happens to cover U+0020.
+                    if applied_space_width.is_some() {
+                        glyph.glyph_type = GlyphType::Stretch { width_cols: 1 };
+                        let natural_width = face_space_width.unwrap_or(glyph.pixel_width);
+                        glyph.pixel_width = item_layout.horizontal_advance_px(' ', natural_width);
+                        if let Some(metrics) = face_vertical_metrics {
+                            glyph.pixel_height = metrics.height_px;
+                            glyph.pixel_ascent = metrics.ascent_px;
+                        }
                     }
                 }
+                let reference_height = raise_reference_height
+                    .or_else(|| (glyph.pixel_height > 0.0).then_some(glyph.pixel_height))
+                    .unwrap_or(self.layout.height_px);
+                glyph.vertical_offset_px = item_layout.vertical_offset_px(reference_height);
             }
-            let reference_height = if glyph.pixel_height > 0.0 {
-                glyph.pixel_height
-            } else {
-                self.layout.height_px
-            };
-            glyph.vertical_offset_px = item_layout.vertical_offset_px(reference_height);
+        } else {
+            // Without `raise`, `height`, or `space-width`, `vertical_offset_px`
+            // is unconditionally 0.0 and freshly pushed glyphs already start at
+            // 0.0; verify that invariant in debug builds.
+            debug_assert!(
+                self.row.glyphs[area_index][before_len..]
+                    .iter()
+                    .all(|glyph| glyph.vertical_offset_px == 0.0),
+                "fresh glyphs without raise/height/space-width must start with zero vertical offset"
+            );
         }
         // Read one glyph's metrics before mutating the row extent. Keeping
         // those borrows separate avoids allocating a temporary vector for
@@ -4047,7 +4206,12 @@ impl<'layout, 'row, 'measurer> DisplayRowWriter<'layout, 'row, 'measurer> {
             return None;
         }
         let explicit_height = stretch.height.as_ref().and_then(|length| {
-            self.length_pixels(length, self.layout.height_px, PixelCalcAxis::Vertical)
+            self.length_pixels(
+                length,
+                self.layout.height_px,
+                PixelCalcAxis::Vertical,
+                face_id,
+            )
         });
         // GNU `produce_stretch_glyph` (`src/xdisp.c:32970, 32994-33000`):
         // an explicit `:height 0` stretch appends no glyph (`height > 0` fails),
@@ -4064,7 +4228,12 @@ impl<'layout, 'row, 'measurer> DisplayRowWriter<'layout, 'row, 'measurer> {
             .ascent
             .as_ref()
             .and_then(|length| {
-                self.length_pixels(length, self.layout.ascent_px, PixelCalcAxis::Vertical)
+                self.length_pixels(
+                    length,
+                    self.layout.ascent_px,
+                    PixelCalcAxis::Vertical,
+                    face_id,
+                )
             })
             .unwrap_or(0.0);
 
@@ -4185,8 +4354,24 @@ impl<'layout, 'row, 'measurer> DisplayRowWriter<'layout, 'row, 'measurer> {
 
     fn push_glyphless(&mut self, glyphless: DisplayGlyphless, face_id: FaceId, charpos: usize) {
         if let GlyphlessMethod::Acronym(acronym) = glyphless.method {
+            let area_index = self.area_index();
+            let before_len = self.row.glyphs[area_index].len();
+            // GNU `produce_glyphless_glyph` (`src/xdisp.c:33429`) never applies
+            // `IT_APPLY_FACE_BOX` or `overline-margin` to glyphless acronyms.
+            let undecorated = self
+                .glyph_measurer
+                .as_deref_mut()
+                .and_then(|measurer| measurer.face_vertical_metrics_px(face_id));
             for ch in acronym.tty_text().chars() {
                 self.push_text_char(ch, face_id, charpos);
+            }
+            if let Some(metrics) = undecorated {
+                for glyph in &mut self.row.glyphs[area_index][before_len..] {
+                    if !glyph.padding {
+                        glyph.pixel_height = metrics.height_px;
+                        glyph.pixel_ascent = metrics.ascent_px;
+                    }
+                }
             }
             return;
         }
@@ -4265,6 +4450,7 @@ impl<'layout, 'row, 'measurer> DisplayRowWriter<'layout, 'row, 'measurer> {
                     length,
                     self.layout.char_width_px,
                     PixelCalcAxis::Horizontal,
+                    face_id,
                 )?;
                 let cols = (pixels / self.layout.char_width_px.max(1.0))
                     .ceil()
@@ -4321,7 +4507,7 @@ impl<'layout, 'row, 'measurer> DisplayRowWriter<'layout, 'row, 'measurer> {
                 // width (GNU `lookup_image`, xdisp.c:30506). Resolve the
                 // operand's images for this evaluation; the sizes are owned, so
                 // the evaluator itself stays free of the display host.
-                let pixel_calc = self.layout.pixel_calc_for_space_spec(prop);
+                let pixel_calc = self.pixel_calc_for_space_spec(prop, face_id)?;
                 let evaluated =
                     calc_pixel_width_or_height(&pixel_calc, prop, true, Some(&mut align_to));
                 // GNU xdisp.c:32878 — when no width form computes, the stretch
@@ -4404,6 +4590,30 @@ impl<'layout, 'row, 'measurer> DisplayRowWriter<'layout, 'row, 'measurer> {
         }
     }
 
+    fn pixel_calc_for_space_spec(
+        &mut self,
+        spec: &neovm_core::emacs_core::Value,
+        face_id: FaceId,
+    ) -> Option<PixelCalcContext> {
+        if !self
+            .layout
+            .space_image_params
+            .as_ref()
+            .is_some_and(|inputs| inputs.catalog.is_some())
+            || !crate::display_pixel_calc::PixelCalcImageSizes::contains_image_operand(spec)
+        {
+            // Numeric and non-window expressions need no font service.
+            return Some(self.layout.pixel_calc.clone());
+        }
+        let font = crate::font::metrics::image_font_or_diagnose(
+            self.glyph_measurer
+                .as_deref_mut()
+                .ok_or(crate::font::metrics::ImageFontUnavailable::MissingService)
+                .and_then(|measurer| measurer.face_image_font_context(face_id)),
+        )?;
+        Some(self.layout.pixel_calc_for_space_spec(spec, &font))
+    }
+
     /// Evaluate a `(space :width/:height/:ascent …)` length.
     ///
     /// `axis` selects GNU's `width_p`: `:width` is horizontal (xdisp.c:32794),
@@ -4411,10 +4621,11 @@ impl<'layout, 'row, 'measurer> DisplayRowWriter<'layout, 'row, 'measurer> {
     /// numbers scale by `FRAME_LINE_HEIGHT` rather than `FRAME_COLUMN_WIDTH`
     /// and `in`/`mm`/`cm` convert through the vertical resolution.
     fn length_pixels(
-        &self,
+        &mut self,
         length: &DisplayLength,
         em_px: f32,
         axis: PixelCalcAxis,
+        face_id: FaceId,
     ) -> Option<f32> {
         match length {
             DisplayLength::Pixels(px) => Some(*px),
@@ -4425,7 +4636,7 @@ impl<'layout, 'row, 'measurer> DisplayRowWriter<'layout, 'row, 'measurer> {
             // authority scales bare numbers consistently with the explicit
             // `Em` arm above.
             DisplayLength::Expr(prop) => {
-                let pixel_calc = self.layout.pixel_calc_for_space_spec(prop);
+                let pixel_calc = self.pixel_calc_for_space_spec(prop, face_id)?;
                 calc_pixel_width_or_height(&pixel_calc, prop, axis.is_horizontal(), None)
                     .map(|pixels| pixels as f32)
             }

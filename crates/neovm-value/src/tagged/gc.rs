@@ -56,6 +56,7 @@ pub mod symbol_table;
 
 mod cache_root_scan;
 pub mod condition_snapshots;
+mod cons_write_sink;
 mod mapped_spans;
 mod publication;
 #[cfg(test)]
@@ -1124,6 +1125,32 @@ pub struct TaggedHeap {
     /// Trailing, so no pinned offset in `store_layout.rs` moves.
     sweep_bool_vector_page_cursor: usize,
     sweep_bool_vector_page_end: usize,
+    /// Shared atomic pacing & pending-lease bridge attached while a parallel
+    /// era is open (`EraConsBlockPool::shared()`). Single source of truth for
+    /// remaining bytes until GC across Main and parallel owners, and lock-free
+    /// pending-lease visibility for `has_owner_cons_reserves()`.
+    /// Trailing, so no pinned offset in `store_layout.rs` or `cold_gc.rs` moves.
+    era_pool_shared: Option<std::sync::Arc<era_cons_pool::EraPoolShared>>,
+    /// Uninterned symbols this heap's full collections found unreachable,
+    /// waiting for the World to release them (`symbol_reclaim`). Trailing,
+    /// so no pinned offset in `store_layout.rs` or `cold_gc.rs` moves.
+    symbol_reclaim: symbol_reclaim::SymbolReclaim,
+    /// Always-on QSBR/epoch reclamation registry (G6). Trailing, so no pinned offset moves.
+    reclaim: std::sync::Arc<qsbr_reclaim::ReclaimRegistry>,
+    /// Active concurrent mark cycle registered with [`Self::reclaim`], if any.
+    active_reclaim_mark_cycle: Option<std::num::NonZeroU64>,
+    /// Immutable per-heap ITU cons-write sink bound once in
+    /// `WorldStorageBuilder::build`. Trailing, so no pinned offset moves.
+    cons_write_sink: std::sync::OnceLock<super::cons_cell::sink::BoundConsWriteSink>,
+    /// Authoritative per-heap ITU cons-write engagement flag (0 = off, 1 = engaged).
+    /// Mirrored as a fast-path hint into `StoreWindows::itu_engaged` (C1).
+    /// Trailing, so no pinned offset in `store_layout.rs` or `cold_gc.rs` moves.
+    itu_engaged: Cell<u8>,
+    /// B14c: stopped-world peer/work private buffer inventory overlay installed
+    /// only during `StoppedCollectorJob::run` in `gc-memory-telemetry` builds.
+    /// Trailing and feature-gated so default builds keep identical layout/cost.
+    #[cfg(feature = "gc-memory-telemetry")]
+    stopped_telemetry_overlay: Option<Vec<memory_inventory::BufferInventory>>,
 }
 
 impl Default for TaggedHeap {
@@ -1259,6 +1286,8 @@ impl TaggedHeap {
             published_payload_roots: publication_roots::PublishedPayloadRoots::default(),
             pending_native_destroys: None,
             mapped_spans: mapped_spans::MappedAddressRanges::new(),
+            #[cfg(feature = "gc-memory-telemetry")]
+            stopped_telemetry_overlay: None,
             dirty_owner_bits: FxHashSet::default(),
             dirty_writes: Vec::new(),
             gc_collections: 0,
@@ -1327,6 +1356,10 @@ impl TaggedHeap {
             sweep_marker_page_end: 0,
             sweep_bignum_page_end: 0,
             sweep_bool_vector_page_end: 0,
+            era_pool_shared: None,
+            symbol_reclaim: symbol_reclaim::SymbolReclaim::default(),
+            cons_write_sink: std::sync::OnceLock::new(),
+            itu_engaged: Cell::new(0),
             sweep_cons_live_cells: 0,
             sweep_noncons_pending: std::ptr::null_mut(),
             sweep_noncons_live_bytes: 0,
@@ -1405,6 +1438,8 @@ impl TaggedHeap {
             card_table_base_5: Cell::new(0),
             card_table_base_6: Cell::new(0),
             card_table_base_7: Cell::new(0),
+            reclaim: qsbr_reclaim::ReclaimRegistry::new(),
+            active_reclaim_mark_cycle: None,
         };
         if knobs::concurrent_claims_on() {
             heap.install_concurrent_claims();
@@ -1458,8 +1493,38 @@ impl TaggedHeap {
         self.write_tracking_mode
     }
 
+    /// Attach the open parallel era's shared atomic pacing & pending-lease
+    /// bridge so Main's allocation slow path, `should_collect()`, threshold
+    /// updates, and `has_owner_cons_reserves()` backstops share the single
+    /// source of truth with `EraConsBlockPool`.
+    pub(super) fn attach_era_pool_shared(
+        &mut self,
+        shared: std::sync::Arc<era_cons_pool::EraPoolShared>,
+    ) {
+        self.era_pool_shared = Some(shared);
+    }
+
+    /// Detach the parallel era's shared pacing bridge at era finish.
+    pub(super) fn detach_era_pool_shared(&mut self) {
+        self.era_pool_shared = None;
+    }
+
+    /// Remaining pacing bytes in the current GC cycle. Reads the shared atomic
+    /// countdown while a parallel era is open; falls back to the serial
+    /// `gc_threshold - bytes_since_gc` calculation outside an era.
+    #[inline(always)]
+    pub(super) fn pacing_budget_remaining(&self) -> usize {
+        if let Some(shared) = &self.era_pool_shared {
+            return shared.pacing_budget_remaining();
+        }
+        self.gc_threshold.saturating_sub(self.bytes_since_gc())
+    }
+
     #[inline(always)]
     pub fn should_collect(&self) -> bool {
+        if let Some(shared) = &self.era_pool_shared {
+            return shared.is_budget_exhausted();
+        }
         self.bytes_since_gc() >= self.gc_threshold
     }
 
@@ -1533,13 +1598,25 @@ impl TaggedHeap {
         self.non_cons_object_addrs.contains(&addr)
     }
 
+    fn update_gc_threshold_inner(&mut self, new_threshold: usize) {
+        let old_threshold = self.gc_threshold;
+        self.gc_threshold = new_threshold;
+        if let Some(shared) = &self.era_pool_shared {
+            if new_threshold > old_threshold {
+                shared.credit_threshold_increase(new_threshold - old_threshold, new_threshold);
+            } else if new_threshold < old_threshold {
+                shared.debit_bytes(old_threshold - new_threshold);
+            }
+        }
+    }
+
     /// Era follow-up row (peer 10:5xZ item 3): safe pacing knob for the
     /// re-homed fixtures. Assigns the threshold exactly and deliberately does
     /// not arm the runtime override flag, matching the former field write.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn set_gc_threshold_for_test(&mut self, threshold: usize) {
-        self.gc_threshold = threshold;
+        self.update_gc_threshold_inner(threshold);
     }
 
     /// Era follow-up row: copied read observer over the JIT cons window.
@@ -1558,13 +1635,13 @@ impl TaggedHeap {
     }
 
     pub fn set_gc_threshold(&mut self, threshold: usize) {
-        self.gc_threshold = threshold.max(1);
+        self.update_gc_threshold_inner(threshold.max(1));
         self.gc_threshold_overridden = true;
     }
 
     pub fn set_gc_threshold_from_runtime(&mut self, threshold: usize) {
         if !self.gc_threshold_overridden {
-            self.gc_threshold = threshold.max(1);
+            self.update_gc_threshold_inner(threshold.max(1));
         }
     }
 
@@ -1879,84 +1956,9 @@ impl TaggedHeap {
         // extra saturating add.
         // A plain add: a usize of allocated bytes cannot overflow.
         self.current_mutator_gc_mut().bytes_since_gc += bytes;
-    }
-
-    fn vector_storage_bytes<T>(values: &Vec<T>) -> usize {
-        values.capacity().saturating_mul(size_of::<T>())
-    }
-
-    fn lisp_value_vec_storage_bytes(values: &LispValueVec) -> usize {
-        values
-            .owned_capacity()
-            .saturating_mul(size_of::<TaggedValue>())
-    }
-
-    fn hash_table_object_bytes(obj: &HashTableObj) -> usize {
-        size_of::<HashTableObj>().saturating_add(obj.table.data.known_storage_bytes())
-    }
-
-    fn lambda_object_bytes(obj: &LambdaObj) -> usize {
-        size_of::<LambdaObj>().saturating_add(Self::lisp_value_vec_storage_bytes(&obj.data))
-    }
-
-    fn macro_object_bytes(obj: &MacroObj) -> usize {
-        size_of::<MacroObj>().saturating_add(Self::lisp_value_vec_storage_bytes(&obj.data))
-    }
-
-    fn bytecode_object_bytes(obj: &ByteCodeObj) -> usize {
-        let data = &obj.data;
-        size_of::<ByteCodeObj>()
-            .saturating_add(data.resident_ops_capacity().saturating_mul(size_of::<Op>()))
-            .saturating_add(
-                data.constants()
-                    .owned_capacity()
-                    .saturating_mul(size_of::<TaggedValue>()),
-            )
-            .saturating_add(data.params().named().map_or(0, |params| {
-                params
-                    .required
-                    .capacity()
-                    .saturating_add(params.optional.capacity())
-                    .saturating_mul(size_of::<SymId>())
-            }))
-            .saturating_add(
-                data.resident_gnu_byte_offset_map_capacity()
-                    .saturating_mul(size_of::<GnuByteOffsetMapEntry>()),
-            )
-            .saturating_add(
-                data.gnu_bytecode_bytes()
-                    .map_or(0, |bytes| bytes.owned_bytes()),
-            )
-            .saturating_add(Self::vector_storage_bytes(&data.extra_slots))
-            .saturating_add(data.docstring.as_ref().map_or(0, |doc| doc.sbytes()))
-    }
-
-    fn record_object_bytes(obj: &RecordObj) -> usize {
-        size_of::<RecordObj>().saturating_add(Self::lisp_value_vec_storage_bytes(&obj.data))
-    }
-
-    fn font_object_bytes(obj: &FontObj) -> usize {
-        let identity = &obj.data.identity;
-        size_of::<FontObj>()
-            .saturating_add(Self::lisp_value_vec_storage_bytes(&obj.data.fields))
-            .saturating_add(identity.stable_key.capacity())
-            .saturating_add(identity.file_path.as_ref().map_or(0, String::capacity))
-            .saturating_add(
-                identity
-                    .postscript_name
-                    .as_ref()
-                    .map_or(0, String::capacity),
-            )
-            .saturating_add(
-                identity
-                    .variation_coords
-                    .capacity()
-                    .saturating_mul(size_of::<neovm_display_identity::font::FontVariationCoord>()),
-            )
-    }
-
-    fn obarray_object_bytes(obj: &ObarrayObj) -> usize {
-        size_of::<ObarrayObj>().saturating_add(Self::lisp_value_vec_storage_bytes(&obj.buckets))
+        if let Some(shared) = &self.era_pool_shared {
+            shared.debit_bytes(bytes);
+        }
     }
 
     /// # Safety
@@ -2623,6 +2625,7 @@ pub mod arena_pages;
 pub use arena_pages::*;
 
 pub(crate) mod gc_thread;
+pub(crate) mod symbol_reclaim;
 #[cfg(any(test, feature = "test-support"))]
 pub use gc_thread::set_tagged_heap;
 pub use gc_thread::*;
@@ -2745,7 +2748,11 @@ pub(crate) use mutator_registration::{
     GenericProofEra as ProofEra, GenericProofEraFinishFailure as ProofEraFinishFailure,
 };
 
+pub mod qsbr_reclaim;
+pub use qsbr_reclaim::facade::*;
+
 mod alloc_region;
+mod era_cons_pool;
 mod owner_alloc_region;
 use alloc_region::RegionBook;
 #[cfg(not(feature = "test-support"))]
@@ -2758,6 +2765,8 @@ pub use alloc_region::owner_era_reserve::*;
 use alloc_region::{CONS_REGION_MAX_CELLS, ConsRegionSource, FLOAT_REGION_MAX_SLOTS};
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use barrier_window::published_barrier_window;
+#[doc(hidden)]
+pub use era_cons_pool::{STOP_FREE_BATCH_CAP, StopFreeRefillOutcome};
 #[cfg_attr(not(feature = "jit"), allow(unused_imports))]
 #[doc(hidden)]
 pub use jit_state::{

@@ -53,13 +53,17 @@ impl neovm_eval::emacs_core::eval::DisplayHost for CatalogHost {
     fn set_clipboard_text(&mut self, _text: Option<&str>) -> Result<(), String> {
         Ok(())
     }
-    fn clipboard_text(&mut self) -> Result<Option<String>, String> {
+    fn clipboard_text(
+        &mut self,
+    ) -> Result<Option<neomacs_display_protocol::SelectionValue>, String> {
         Ok(None)
     }
     fn set_primary_selection_text(&mut self, _text: Option<&str>) -> Result<(), String> {
         Ok(())
     }
-    fn primary_selection_text(&mut self) -> Result<Option<String>, String> {
+    fn primary_selection_text(
+        &mut self,
+    ) -> Result<Option<neomacs_display_protocol::SelectionValue>, String> {
         Ok(None)
     }
     fn primary_selection_owner(
@@ -233,6 +237,7 @@ impl neovm_eval::emacs_core::eval::DisplayHost for CatalogHost {
                     coverage_handle: neovm_value::display_vocab::FontEntityHandle::new(
                         20 + index as u32,
                     ),
+                    driver: Some(neovm_value::intern::intern("neo-driver")),
                     family: LispString::new(family.to_owned(), false),
                     foundry: Some(LispString::new("neo".to_owned(), false)),
                     registry: Some(LispString::new("iso10646-1".to_owned(), false)),
@@ -243,7 +248,6 @@ impl neovm_eval::emacs_core::eval::DisplayHost for CatalogHost {
                     spacing: Some(100),
                     postscript_name: None,
                 },
-                driver: Some(neovm_value::intern::intern("neo-driver")),
                 pixel_size: Some(0),
                 average_width: Some(0),
             };
@@ -338,6 +342,7 @@ impl neovm_eval::emacs_core::eval::DisplayHost for CatalogHost {
         }
         Ok(Some(neovm_eval::emacs_core::eval::ResolvedFontSpecMatch {
             coverage_handle: neovm_value::display_vocab::FontEntityHandle::new(3),
+            driver: Some(neovm_value::intern::intern("neo-driver")),
             family: LispString::new("Neo Mono".to_owned(), false),
             foundry: Some(LispString::new("neo".to_owned(), false)),
             registry: Some(LispString::new("iso10646-1".to_owned(), false)),

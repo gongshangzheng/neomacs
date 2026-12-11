@@ -40,7 +40,8 @@ fn install_complete_geometry(
 fn window_params() -> WindowParams {
     WindowParams {
         space_image_catalog: None,
-        resolve_images_sync: false,
+        platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
+        pending_sync_images: None,
         window_id: 41,
         buffer_id: 7,
         bounds: Rect::new(10.0, 20.0, 120.0, 100.0),
@@ -97,6 +98,7 @@ fn window_params() -> WindowParams {
         cursor_kind: CursorKind::FilledBox,
         cursor_bar_width: CursorBarWidth::default(),
         x_stretch_cursor: false,
+        cursor_follow_glyph: false,
         cursor_color: 0,
         cursor_foreground: 0,
         cursor_effects: None,
@@ -111,6 +113,7 @@ fn window_params() -> WindowParams {
         fill_column_indicator_char: '|',
         fill_column_indicator_fg: 0,
         extra_line_spacing: 0.0,
+        overline_margin: crate::types::OverlineMargin::GNU_DEFAULT,
         selective_display: 0,
         escape_glyph_fg: 0,
         nobreak_char_display: crate::types::NobreakDisplayMode::Literal,
@@ -153,6 +156,7 @@ fn frame_params() -> FrameParams {
         divider_first_fg: 0x404040,
         divider_last_fg: 0x505050,
         face_near_same_color_threshold: 30_000,
+        overline_margin: crate::types::OverlineMargin::GNU_DEFAULT,
     }
 }
 

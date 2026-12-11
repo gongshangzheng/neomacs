@@ -11,7 +11,7 @@
 //! comparisons therefore require the staged base binary, not this opt-out.
 use super::{
     InactiveMiniWindowSource, ResolvedWindowDisplaySource, WindowDisplaySource,
-    WindowLayoutWalkPurpose, WindowParams, window_source_has_fontification_callbacks,
+    WindowLayoutWalkPurpose, WindowParams,
 };
 use std::ffi::OsStr;
 use std::sync::OnceLock;
@@ -60,6 +60,7 @@ pub(super) fn resolve_window_display_source_params_legacy(
     evaluator: &mut neovm_core::emacs_core::Context,
     params: &WindowParams,
     purpose: WindowLayoutWalkPurpose,
+    pending_sync_images: Option<&crate::types::PendingSyncImageQueue>,
 ) -> ResolvedWindowDisplaySource {
     let window_id = neovm_core::window::WindowId(params.window_id as u64);
     // Hand layout a shared handle to the image catalog: `(space :align-to …)`
@@ -145,13 +146,13 @@ pub(super) fn resolve_window_display_source_params_legacy(
                 Some(start)
             }
             WindowLayoutQueryScope::Position { target } => {
-                // A viewport can reach sparse fontification sites after a
-                // fold beyond the target. Preserve that callback extent.
-                if !window_source_has_fontification_callbacks(evaluator, params.buffer_id) {
-                    params.query_target = Some(crate::types::LayoutCharPos0::new(
-                        target.as_i64().saturating_sub(1),
-                    ));
-                }
+                // GNU `pos_visible_p` (src/xdisp.c:1772-1774, 1824) runs
+                // `move_it_to(..., charpos, ..., MOVE_TO_POS | MOVE_TO_Y)`
+                // followed by `line_bottom_y(&it)`, stopping after the target
+                // row regardless of whether `fontification-functions` is set.
+                params.query_target = Some(crate::types::LayoutCharPos0::new(
+                    target.as_i64().saturating_sub(1),
+                ));
                 None
             }
             WindowLayoutQueryScope::Viewport => None,
@@ -172,7 +173,10 @@ pub(super) fn resolve_window_display_source_params_legacy(
         .local_display_host_ref()
         .and_then(|host| host.image_catalog_shared())
         .map(crate::types::SharedImageCatalog);
-    params.resolve_images_sync = matches!(purpose, WindowLayoutWalkPurpose::SynchronousQuery(_));
+    params.pending_sync_images = matches!(purpose, WindowLayoutWalkPurpose::SynchronousQuery(_))
+        .then(|| pending_sync_images.cloned())
+        .flatten();
+    keep_row_cursor_for_text_overlay_arrows(evaluator, &mut params);
     let params = &params;
 
     if matches!(
@@ -239,10 +243,25 @@ pub(super) fn resolve_window_display_source_params_legacy(
     }
 }
 
+fn keep_row_cursor_for_text_overlay_arrows(
+    evaluator: &neovm_core::emacs_core::Context,
+    params: &mut WindowParams,
+) {
+    if params.cursor_follow_glyph && params.left_fringe_width <= 0.0 {
+        // The text-area arrow can replace the point glyph after cursor
+        // publication. A fringe bitmap leaves the glyph intact.
+        params.cursor_follow_glyph = super::scroll_coverage::inactive_overlay_arrows(
+            evaluator,
+            Some(neovm_core::buffer::BufferId(params.buffer_id)),
+        );
+    }
+}
+
 pub(super) fn resolve_window_display_source_params(
     evaluator: &mut neovm_core::emacs_core::Context,
     params: &mut WindowParams,
     purpose: WindowLayoutWalkPurpose,
+    pending_sync_images: Option<&crate::types::PendingSyncImageQueue>,
 ) -> WindowDisplaySource {
     let window_id = neovm_core::window::WindowId(params.window_id as u64);
     // Hand layout a shared handle to the image catalog: `(space :align-to …)`
@@ -327,13 +346,13 @@ pub(super) fn resolve_window_display_source_params(
                 Some(start)
             }
             WindowLayoutQueryScope::Position { target } => {
-                // A viewport can reach sparse fontification sites after a
-                // fold beyond the target. Preserve that callback extent.
-                if !window_source_has_fontification_callbacks(evaluator, params.buffer_id) {
-                    params.query_target = Some(crate::types::LayoutCharPos0::new(
-                        target.as_i64().saturating_sub(1),
-                    ));
-                }
+                // GNU `pos_visible_p` (src/xdisp.c:1772-1774, 1824) runs
+                // `move_it_to(..., charpos, ..., MOVE_TO_POS | MOVE_TO_Y)`
+                // followed by `line_bottom_y(&it)`, stopping after the target
+                // row regardless of whether `fontification-functions` is set.
+                params.query_target = Some(crate::types::LayoutCharPos0::new(
+                    target.as_i64().saturating_sub(1),
+                ));
                 None
             }
             WindowLayoutQueryScope::Viewport => None,
@@ -354,7 +373,10 @@ pub(super) fn resolve_window_display_source_params(
         .local_display_host_ref()
         .and_then(|host| host.image_catalog_shared())
         .map(crate::types::SharedImageCatalog);
-    params.resolve_images_sync = matches!(purpose, WindowLayoutWalkPurpose::SynchronousQuery(_));
+    params.pending_sync_images = matches!(purpose, WindowLayoutWalkPurpose::SynchronousQuery(_))
+        .then(|| pending_sync_images.cloned())
+        .flatten();
+    keep_row_cursor_for_text_overlay_arrows(evaluator, params);
 
     if matches!(
         purpose,

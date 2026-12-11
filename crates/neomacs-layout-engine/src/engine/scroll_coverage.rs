@@ -1133,6 +1133,9 @@ impl LayoutEngine {
             chrome_modified_flag: retained.chrome_modified_flag,
             chrome_fingerprints: None,
             start_at_line_beg: retained.start_at_line_beg,
+            cached_body_face_ids: std::sync::OnceLock::new(),
+            cached_all_face_ids: std::sync::OnceLock::new(),
+            body_content_id: 0,
         };
         tracing::debug!(target: "neomacs_layout_engine::scroll_coverage",
             window = window.0, start = start.get(), row_count,
@@ -1216,16 +1219,19 @@ impl LayoutEngine {
         };
         // Each idle step extends the exact main-thread read certificate.
         // No Lisp values or collection identities are sent to the worker.
-        let (result, reads) = collection_reads::capture(|| {
-            if capture
-                .reads
-                .as_ref()
-                .is_some_and(|reads| !reads.unchanged_and_observe())
-            {
-                return Err(RowProgramError::Cancelled);
-            }
-            self.capture_scroll_row(evaluator, &mut capture)
-        });
+        let (result, reads) = collection_reads::capture_for_memo(
+            collection_reads::ReleasableMemoKind::Layout,
+            || {
+                if capture
+                    .reads
+                    .as_ref()
+                    .is_some_and(|reads| !reads.unchanged_and_observe())
+                {
+                    return Err(RowProgramError::Cancelled);
+                }
+                self.capture_scroll_row(evaluator, &mut capture)
+            },
+        );
         // Unsupported source syntax ends this page, not its already complete
         // prefix. Cancellation and a failed dependency certificate still
         // reject the whole page, including work captured in earlier steps.
@@ -1288,12 +1294,15 @@ impl LayoutEngine {
                     .count()
                     >= 4
             {
-                let (valid, reads) = collection_reads::capture(|| {
-                    capture
-                        .reads
-                        .as_ref()
-                        .is_some_and(CollectionReads::unchanged_and_observe)
-                });
+                let (valid, reads) = collection_reads::capture_for_memo(
+                    collection_reads::ReleasableMemoKind::Layout,
+                    || {
+                        capture
+                            .reads
+                            .as_ref()
+                            .is_some_and(CollectionReads::unchanged_and_observe)
+                    },
+                );
                 if !valid {
                     return Err(RowProgramError::Cancelled);
                 }
@@ -1585,6 +1594,7 @@ impl LayoutEngine {
         }
         let geometry = RowProgramGeometry {
             inherited_line_spacing: key.extra_line_spacing,
+            overline_margin: key.overline_margin,
             character_wrap: key.wrap_mode == crate::types::LineWrapMode::Wrap,
             word_wrap: key.word_wrap,
             word_wrap_policy: key.word_wrap_policy.clone(),
@@ -1627,6 +1637,7 @@ impl LayoutEngine {
                 metrics.char_width(),
                 GlyphAdvanceQuantization::PreserveLogicalPixels,
                 DisplayRowMeasurementMode::ConcreteFont,
+                key.overline_margin,
             );
             RowProgram::capture_fragment(
                 geometry,

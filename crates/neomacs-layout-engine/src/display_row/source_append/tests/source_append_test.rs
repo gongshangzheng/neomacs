@@ -167,6 +167,7 @@ fn text_row_source_render_state<'a>(
         text_row_output_render_state(builder, output_emitter, evaluator),
         font_metrics,
         DisplayRowMeasurementMode::LogicalCells,
+        crate::types::OverlineMargin::GNU_DEFAULT,
         crate::display_row::face_environment::FrameFaces::new(face_resolver)
             .unremapped_window_for_test(),
     )
@@ -271,6 +272,7 @@ fn emitted_row(
         start_buffer_pos: Some(LispCharPos1::new(start_lisp)),
         end_buffer_pos: Some(LispCharPos1::new(end_lisp)),
         end_source: Default::default(),
+        leading_skip: Default::default(),
         fringe: Default::default(),
     }
 }
@@ -5820,8 +5822,11 @@ fn append_rendered_display_row_fragment_to_text_row_and_emit_appends_glyphs_and_
             RenderFaceRef::FaceId(FaceId::new(7)),
             StringSourceRootScope::Rooted(eval.owned_root_retainer()),
         );
-        let mut renderer =
-            DisplayRowRenderer::new(&mut font_metrics, DisplayRowMeasurementMode::LogicalCells);
+        let mut renderer = DisplayRowRenderer::new(
+            &mut font_metrics,
+            DisplayRowMeasurementMode::LogicalCells,
+            crate::types::OverlineMargin::GNU_DEFAULT,
+        );
         let mut source_state = DisplayRowSourceState::frame_local();
         DisplayRowSourceFragmentFrame::new(
             DisplayRowGeometry::new(0.0, 160.0, 16.0, 8.0, 12.0, DisplayTabPolicy::every(8)),
@@ -8112,12 +8117,15 @@ fn buffer_end_of_buffer_tail_render_request_captures_cursor_and_renders_overlay(
     assert_eq!(captured.col, 3);
     assert_eq!(x, 32.0);
     assert_eq!(col, 4);
+    // EOB insertion boundary lands AFTER the EOB before-string "Z" (GNU
+    // `IT_EOB` after `load_overlay_strings`), while the visual cursor stays at
+    // col 3 before "Z".
     let eob = context
         .output_emitter
         .point_for_lisp_buffer_pos(LispCharPos1::new(4))
         .expect("visible EOB insertion boundary");
-    assert_eq!((eob.x, eob.y, eob.width, eob.height), (24, 0, 8, 18));
-    assert_eq!((eob.row, eob.col), (0, 3));
+    assert_eq!((eob.x, eob.y, eob.width, eob.height), (32, 0, 8, 18));
+    assert_eq!((eob.row, eob.col), (0, 4));
     context
         .builder
         .edit_current_row_for_test(|row| {
@@ -8349,6 +8357,7 @@ fn buffer_text_window_body_install_request_records_positions_and_edge_markers() 
                 &face_resolver,
                 &mut face_ids,
                 StringSourceRootScope::Rooted(eval.owned_root_retainer()),
+                crate::types::OverlineMargin::GNU_DEFAULT,
             ),
         ),
         |pos| EmacsBytePos::new(97 + pos.get()),
@@ -8510,6 +8519,7 @@ fn buffer_text_window_terminal_right_border_request_installs_face_and_border() {
             &face_resolver,
             &mut face_ids,
             StringSourceRootScope::CallbackFree,
+            crate::types::OverlineMargin::GNU_DEFAULT,
         ),
         &effective_default_face,
     );
@@ -8555,6 +8565,7 @@ fn terminal_right_border_decoration_preserves_the_rows_semantic_role() {
             &face_resolver,
             &mut face_ids,
             StringSourceRootScope::CallbackFree,
+            crate::types::OverlineMargin::GNU_DEFAULT,
         ),
         &effective_default_face,
     );
@@ -8609,6 +8620,7 @@ fn terminal_right_border_face_id_comes_from_the_shared_frame_allocator() {
             &face_resolver,
             &mut face_ids,
             StringSourceRootScope::CallbackFree,
+            crate::types::OverlineMargin::GNU_DEFAULT,
         ),
         &effective_default_face,
     );
@@ -8655,6 +8667,7 @@ fn buffer_text_window_terminal_right_border_request_pads_blank_rows_and_preserve
             &face_resolver,
             &mut face_ids,
             StringSourceRootScope::CallbackFree,
+            crate::types::OverlineMargin::GNU_DEFAULT,
         ),
         &effective_default_face,
     );
@@ -8751,6 +8764,7 @@ fn terminal_right_border_padding_uses_the_effective_window_default_face() {
             &face_resolver,
             &mut face_ids,
             StringSourceRootScope::Rooted(_runtime.owned_root_retainer()),
+            crate::types::OverlineMargin::GNU_DEFAULT,
         ),
         crate::display_row::special_glyphs::TextWindowRightBorder {
             ch: '|',
@@ -8864,6 +8878,7 @@ fn right_edge_truncation_marker_measures_text_area_only_with_margins() {
             &face_resolver,
             &mut face_ids,
             StringSourceRootScope::CallbackFree,
+            crate::types::OverlineMargin::GNU_DEFAULT,
         ),
         crate::display_row::special_glyphs::TextWindowRightEdgeMarkers {
             display_text_row_base: 0,
@@ -10669,7 +10684,8 @@ fn append_lisp_string_to_text_row_resolves_image_display_property_through_displa
         DisplayTabPolicy::from_origin_and_tab_width(text_bounds.x, 8),
     );
     let end = {
-        let mut font_metrics = None;
+        // Certify the image font without relying on the host font catalog.
+        let mut font_metrics = Some(crate::font::metrics::test_catalog::metrics_service());
         let mut source_render = text_row_source_render_state(
             &mut builder,
             &mut output_emitter,
@@ -11066,7 +11082,8 @@ fn display_property_replacement_measures_non_unicode_first_escape_glyph() {
 fn display_property_media_replacement_carries_the_frame_foreground() {
     let _eval = neovm_core::emacs_core::eval_hook_installers::new_context();
     let active_face = test_active_face_state(FaceId::new(7), 8.0);
-    let mut font_metrics = None;
+    // Graphical XPM lookup requires the realized face font, just like SVG.
+    let mut font_metrics = Some(crate::font::metrics::test_catalog::metrics_service());
     let mut params = test_display_space_window_params();
     params.default_fg = 0x00_aa_00_00;
     params.frame_foreground = 0x00_12_34_56;
@@ -11120,7 +11137,8 @@ fn display_property_media_replacement_carries_the_frame_foreground() {
 fn margin_media_replacement_carries_the_frame_foreground() {
     let _eval = neovm_core::emacs_core::eval_hook_installers::new_context();
     let active_face = test_active_face_state(FaceId::new(7), 8.0);
-    let mut font_metrics = None;
+    // Margin images use the same realized-font lookup precondition.
+    let mut font_metrics = Some(crate::font::metrics::test_catalog::metrics_service());
     let mut params = test_display_space_window_params();
     params.default_fg = 0x00_aa_00_00;
     params.frame_foreground = 0x00_12_34_56;
@@ -11838,7 +11856,8 @@ fn display_replacement_stretch_append_item_names_cursor_and_extent_policy() {
 fn test_display_space_window_params() -> WindowParams {
     WindowParams {
         space_image_catalog: None,
-        resolve_images_sync: false,
+        platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
+        pending_sync_images: None,
         window_id: 1,
         buffer_id: 1,
         bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
@@ -11895,6 +11914,7 @@ fn test_display_space_window_params() -> WindowParams {
         cursor_kind: neomacs_display_protocol::frame_glyphs::CursorKind::FilledBox,
         cursor_bar_width: neomacs_display_protocol::frame_glyphs::CursorBarWidth::TWO,
         x_stretch_cursor: false,
+        cursor_follow_glyph: false,
         cursor_color: 0xFFFFFF,
         cursor_foreground: 0x000000,
         cursor_effects: None,
@@ -11909,6 +11929,7 @@ fn test_display_space_window_params() -> WindowParams {
         fill_column_indicator_char: '|',
         fill_column_indicator_fg: 0,
         extra_line_spacing: 0.0,
+        overline_margin: crate::types::OverlineMargin::GNU_DEFAULT,
         selective_display: 0,
         escape_glyph_fg: 0,
         nobreak_char_display: crate::types::NobreakDisplayMode::Literal,
@@ -12070,6 +12091,7 @@ fn display_replacement_stretch_append_item_resolves_display_space_property() {
         13.0,
         8.0,
         &test_display_space_window_params(),
+        None,
     );
 
     assert_eq!(item.width_px(), 16.0);
@@ -12205,12 +12227,14 @@ fn display_replacement_media_append_item_resolves_direct_media_property() {
         &replacement,
         None,
         &active_face,
+        None,
         DisplayRowFallbackMetrics::from_default_face_extents(8.0, 16.0, 12.0),
         neovm_core::emacs_core::image_catalog::ImageScaleEnvironment::default(),
         None,
         0,
         0,
-        false,
+        &neomacs_display_protocol::PlatformColorMap::empty_arc(),
+        None,
     )
     .expect("direct media replacement");
 
@@ -12235,12 +12259,14 @@ fn display_replacement_media_append_item_resolves_placeholder_item_without_host(
         &DisplayMediaReplacementProperty::Image,
         None,
         &active_face,
+        None,
         DisplayRowFallbackMetrics::from_default_face_extents(8.0, 16.0, 12.0),
         neovm_core::emacs_core::image_catalog::ImageScaleEnvironment::default(),
         None,
         0,
         0,
-        false,
+        &neomacs_display_protocol::PlatformColorMap::empty_arc(),
+        None,
     )
     .expect("image placeholder");
 

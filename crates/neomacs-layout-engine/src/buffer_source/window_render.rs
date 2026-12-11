@@ -132,8 +132,9 @@ impl WindowTextReadBudget {
 
     fn apply(self, request: BufferWindowSourceRequest) -> BufferWindowSourceRequest {
         match self.mode {
-            ViewportSourceReadMode::CharHorizon | ViewportSourceReadMode::ViewportCharHorizon => {
-                request.with_window_chars(self.chars)
+            ViewportSourceReadMode::CharHorizon => request.with_window_chars(self.chars),
+            ViewportSourceReadMode::ViewportCharHorizon => {
+                request.with_window_chars_within_stop(self.chars)
             }
             ViewportSourceReadMode::RowsWithinChars => request.with_window_rows_within(self.chars),
         }
@@ -308,7 +309,9 @@ where
         scroll: Option<crate::incremental_layout::ScrollReplay>,
         pass_records: &mut crate::pass_records::PassRecords,
     ) -> BufferSourceRenderAttemptOutcome {
-        if let Some(mode) = self.viewport_source_read_mode(scroll.is_none()) {
+        if cursor_only.is_none()
+            && let Some(mode) = self.viewport_source_read_mode(scroll.is_none())
+        {
             // A live visibility/point retry re-enters the producer without
             // finishing the discarded attempt's window; its open grid was
             // never published, and the retaken body replaces it. Drop it so
@@ -713,7 +716,12 @@ where
                 request
             }
         } else {
-            BufferWindowSourceRequest::from_window_params(params, geometry.max_rows)
+            let source_rows = if params.measurement_pixels.is_some() {
+                geometry.display_text_rows
+            } else {
+                geometry.max_rows
+            };
+            BufferWindowSourceRequest::from_window_params(params, source_rows)
                 .with_body_read_rows(geometry.matrix_body_rows)
         };
 
@@ -722,7 +730,9 @@ where
             None => source_request,
         };
 
-        let text_source = if scroll.is_some() {
+        let text_source = if cursor_only.is_some() {
+            source_request.metadata_without_read(resolved_window_start, &buf_access)
+        } else if scroll.is_some() {
             source_request.read_exact_into(&buf_access, text_buf)
         } else {
             source_request.read_resolved_into(resolved_window_start, &buf_access, text_buf)
@@ -894,6 +904,7 @@ pub(crate) fn shorter_face_line_at_window_start<B: crate::neovm_bridge::LayoutBu
                     font_size,
                 )
                 .with_foundry(default_face.font_foundry.as_deref())
+                .with_fontset_name(default_face.font_fontset.as_deref())
                 .with_slant(default_face.font_slant)
                 .with_width(default_face.font_width),
             )
@@ -1049,5 +1060,21 @@ mod face_keyword_identity_tests {
         let unique = Value::from_sym_id(make_uninterned_symbol(":foo-probe-unique"));
         assert!(!is_face_keyword(unique));
         assert!(neovm_core::emacs_core::intern::lookup_interned(":foo-probe-unique").is_none());
+    }
+}
+
+#[cfg(test)]
+mod viewport_read_budget_tests {
+    use super::{CharLen, ViewportSourceReadMode, WindowTextReadBudget};
+
+    #[test]
+    fn viewport_char_horizon_grow_promotes_to_char_horizon_914() {
+        let initial = WindowTextReadBudget {
+            chars: CharLen::new(512),
+            mode: ViewportSourceReadMode::ViewportCharHorizon,
+        };
+        let grown = initial.grow();
+        assert_eq!(grown.mode, ViewportSourceReadMode::CharHorizon);
+        assert_eq!(grown.chars.get(), 1024);
     }
 }

@@ -181,6 +181,75 @@ impl std::fmt::Debug for SharedImageCatalog {
     }
 }
 
+/// Nonblocking collector for cold `ImageLookup::Pending` requests observed
+/// during a `SynchronousQuery` layout walk.
+///
+/// Layout walks borrow Lisp `&Value`s while Main holds its QSBR pin, so they
+/// must never block inside `DisplayHost::resolve_image_sync`. Instead, a
+/// synchronous query walk records any pending image requests here, and
+/// `LayoutEngine::query_window_for_purpose` resolves them outside layout via
+/// `Context::image_host_resolve_sync` (which suspends QSBR reclaim across the
+/// blocking host wait) before retrying the layout pass.
+#[derive(Clone, Default)]
+pub struct PendingSyncImageQueue(
+    std::rc::Rc<
+        std::cell::RefCell<
+            Vec<(
+                neomacs_display_protocol::ImageLoadToken,
+                ImageResolveRequest,
+                ImageSizeLimit,
+            )>,
+        >,
+    >,
+);
+
+impl std::fmt::Debug for PendingSyncImageQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PendingSyncImageQueue")
+            .field(&self.0.borrow().len())
+            .finish()
+    }
+}
+
+impl PendingSyncImageQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn record(
+        &self,
+        load: neomacs_display_protocol::ImageLoadToken,
+        request: ImageResolveRequest,
+        limit: ImageSizeLimit,
+    ) {
+        self.0.borrow_mut().push((load, request, limit));
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+
+    pub(crate) fn has_any_unattempted(
+        &self,
+        attempted: &rustc_hash::FxHashSet<neomacs_display_protocol::ImageLoadToken>,
+    ) -> bool {
+        self.0
+            .borrow()
+            .iter()
+            .any(|(load, _, _)| !attempted.contains(load))
+    }
+
+    pub(crate) fn take(
+        &self,
+    ) -> Vec<(
+        neomacs_display_protocol::ImageLoadToken,
+        ImageResolveRequest,
+        ImageSizeLimit,
+    )> {
+        std::mem::take(&mut *self.0.borrow_mut())
+    }
+}
+
 impl WindowParams {
     /// Inputs for resolving `(image …)` operands inside `(space …)` specs.
     pub(crate) fn space_image_inputs(&self) -> crate::display_pixel_calc::PixelCalcImageInputs {
@@ -196,7 +265,8 @@ impl WindowParams {
             default_bg: self.default_bg,
             frame_foreground: self.frame_foreground,
             frame_background: self.frame_background,
-            resolve_images_sync: self.resolve_images_sync,
+            platform_colors: std::sync::Arc::clone(&self.platform_colors),
+            pending_sync_images: self.pending_sync_images.clone(),
         }
     }
 }
@@ -208,18 +278,6 @@ impl SharedImageCatalog {
     #[must_use]
     pub fn lookup(&self, request: ImageResolveRequest, limit: ImageSizeLimit) -> ImageLookup {
         self.0.lookup(request, limit)
-    }
-
-    /// Synchronous metadata/geometry resolution for explicit Lisp layout
-    /// queries (`window-text-pixel-size`, `string-pixel-width`, `posn-at-point`).
-    /// Live redisplay must never call this.
-    #[must_use]
-    pub fn resolve_sync(
-        &self,
-        request: ImageResolveRequest,
-        limit: ImageSizeLimit,
-    ) -> neovm_core::emacs_core::image_catalog::ImageSyncResolution {
-        self.0.resolve_sync(request, limit)
     }
 }
 
@@ -409,16 +467,20 @@ pub struct WindowParams {
     /// `(space :width/:align-to …)` expressions before layout arithmetic runs.
     /// `None` on frames without a catalog — GNU's `FRAME_WINDOW_P` guard.
     pub space_image_catalog: Option<SharedImageCatalog>,
-    /// Whether this layout pass serves an explicit synchronous Lisp query
+    /// Active backend color-resolution policy and logical colors (e.g. Win32
+    /// `Control Panel\Colors`), used by inline image `:foreground`/`:background`
+    /// and forwarded to XPM decoding.
+    pub platform_colors: std::sync::Arc<neomacs_display_protocol::PlatformColorMap>,
+    /// Nonblocking queue populated during explicit synchronous Lisp queries
     /// (`window-text-pixel-size`, `string-pixel-width`, `posn-at-point`,
-    /// `window-end`, `vertical-motion`) rather than live redisplay.
+    /// `window-end`, `vertical-motion`) when a cold `Pending` image is seen.
     ///
-    /// Synchronous queries resolve cold `Pending` images through
-    /// `DisplayHost::resolve_image_sync` (matching GNU `lookup_image`,
-    /// `src/xdisp.c:32444`), because Lisp immediately consumes and may cache
-    /// the returned pixel extent without waiting for an async redraw.
-    /// Live redisplay leaves this `false` so frame presentation never blocks.
-    pub resolve_images_sync: bool,
+    /// Layout never calls `DisplayHost::resolve_image_sync` while borrowing
+    /// Lisp values under Main's QSBR pin. Instead, `LayoutEngine` drains this
+    /// queue outside layout through `Context::image_host_resolve_sync` and
+    /// retries the query pass so Lisp observes GNU `lookup_image` geometry.
+    /// Live redisplay leaves this `None`.
+    pub pending_sync_images: Option<PendingSyncImageQueue>,
     /// Font ascent
     pub font_ascent: f32,
 
@@ -441,6 +503,8 @@ pub struct WindowParams {
     ///
     /// Mirrors GNU `x-stretch-cursor`.
     pub x_stretch_cursor: bool,
+    /// Use the point glyph's font box for the painted graphical cursor.
+    pub cursor_follow_glyph: bool,
     /// Cursor color in sRGB pixel format.
     pub cursor_color: u32,
     /// Foreground used to redraw a glyph inside a filled cursor when the
@@ -475,6 +539,8 @@ pub struct WindowParams {
     pub fill_column_indicator_fg: u32,
     /// Extra line spacing in pixels
     pub extra_line_spacing: f32,
+    /// Effective `overline-margin` (GNU `src/xdisp.c:33716, 39121-39125`).
+    pub overline_margin: OverlineMargin,
     /// selective-display: 0=off, >0=hide lines indented more than N columns
     pub selective_display: i32,
     /// escape-glyph face foreground color
@@ -676,6 +742,58 @@ pub struct FrameParams {
     /// Snapshot of Lisp `face-near-same-color-threshold` for GUI
     /// `:distant-foreground` realization (GNU `src/xfaces.c:1417-1425, 7737-7749`).
     pub face_near_same_color_threshold: i64,
+    /// Global `overline-margin` fallback for frame-level chrome when no selected
+    /// window buffer provides a local binding (GNU `src/xdisp.c:33716, 39121-39125`).
+    pub overline_margin: OverlineMargin,
+}
+
+/// GNU `overline-margin` clamped to `[0, 1_000_000]` GNU device pixels
+/// (`src/xdisp.c:33716, 39121-39125`).
+///
+/// Intentionally does not implement `Default`: every layout constructor that
+/// measures vertical row metrics must pass the effective window/frame value
+/// explicitly so new paths cannot silently fall back to `2` and ignore `let`,
+/// `setq-local`, or `setq`.
+///
+/// Matches [`neomacs_display_protocol::face::BoxLineWidth::logical_geometry`]:
+/// GNU adds `overline_margin` and `box_horizontal_line_width` in the same
+/// frame-pixel coordinate space (`src/xdisp.c:33711-33716`), so dividing by
+/// `device_scale` keeps both additive terms consistent on HiDPI surfaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OverlineMargin {
+    device_px: u32,
+}
+
+impl OverlineMargin {
+    /// GNU default `overline-margin` value (`2` device pixels, `src/xdisp.c:39121-39125`).
+    pub const GNU_DEFAULT: Self = Self { device_px: 2 };
+
+    /// Zero margin (used for advance-only measurers or explicit zero tests).
+    pub const ZERO: Self = Self { device_px: 0 };
+
+    /// Upper clamp for GNU `overline-margin` (`clip_to_bounds (0, overline_margin, 1000000)`).
+    pub const MAX_GNU_VALUE: i64 = 1_000_000;
+
+    /// Clamp a Lisp `overline-margin` integer using GNU's `[0, 1_000_000]` bounds.
+    #[must_use]
+    pub fn from_gnu(raw: i64) -> Self {
+        Self {
+            device_px: raw.clamp(0, Self::MAX_GNU_VALUE) as u32,
+        }
+    }
+
+    /// Raw clamped GNU device-pixel magnitude.
+    #[must_use]
+    pub const fn gnu_value(self) -> u32 {
+        self.device_px
+    }
+
+    /// Convert GNU device pixels into Neomacs logical layout pixels for
+    /// `device_scale`, matching `BoxLineWidth::logical_geometry`.
+    #[must_use]
+    pub fn logical_px(self, device_scale: neomacs_display_protocol::DeviceScale) -> f32 {
+        self.device_px as f32 / device_scale.get()
+    }
 }
 
 #[cfg(test)]

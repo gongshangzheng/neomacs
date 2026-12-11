@@ -35,6 +35,10 @@ DEFAULT_STDIN_TIMEOUT_SECONDS = 30.0
 # - a process-wide global allocator must not leak into other tests
 ALLOWED_EXTRA_TARGETS = {
     ("neovm-core", "main_thread_stack"),
+    # harness = false executable: AppKit and WKWebView must run on the process
+    # main thread, so the #950 native regression cannot share libtest's
+    # worker-thread harness with tests/webview.rs (crates/neomacs-webview/Cargo.toml).
+    ("neomacs-webview", "native_macos"),
     # cfg(miri)-only era fixture entry avoids enumerating the full core harness.
     ("neovm-core", "numeric_storage_miri"),
     # Compile-fail contract runners: the Linux compile-contracts job selects
@@ -44,6 +48,8 @@ ALLOWED_EXTRA_TARGETS = {
     # heap_capability_contracts is the U1 collect/sweep E0133 runner.
     # retained_leaf_contracts is the same kind of runner: trybuild pass and
     # compile-fail fixtures, selected by both compile-contracts jobs.
+    # cons_write_permit_contracts combines the positive sealed-write API
+    # client and trybuild rejection fixtures, also selected by both jobs.
     ("neovm-core", "thread_safety_contracts"),
     ("neovm-core", "chartable_write_contracts"),
     ("neovm-core", "p0s3_contracts"),
@@ -51,6 +57,7 @@ ALLOWED_EXTRA_TARGETS = {
     ("neovm-core", "mint_seal_contracts"),
     ("neovm-core", "heap_capability_contracts"),
     ("neovm-core", "retained_leaf_contracts"),
+    ("neovm-core", "cons_write_permit_contracts"),
     # A process-wide global allocator must not leak into other tests.
     ("neovm-core", "gnu_overlay_deletion_allocations"),
     ("neomacs", "daemon_lifecycle"),

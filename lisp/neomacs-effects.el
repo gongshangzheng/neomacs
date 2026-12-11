@@ -385,16 +385,43 @@ lengthen by hand."
 
 ;;;; Cursor
 
+(defvar neomacs--last-cursor-blink-sync)
+(declare-function neomacs--cursor-blink-mirror-state "term/neo-win" ())
+
+(defun neomacs--record-cursor-blink-override ()
+  "Record the current `blink-cursor-mode' state so non-forced syncs preserve a
+direct defcustom override until `blink-cursor-mode' (or `blink-cursor-interval')
+next changes."
+  (setq neomacs--last-cursor-blink-sync
+        (if (fboundp 'neomacs--cursor-blink-mirror-state)
+            (neomacs--cursor-blink-mirror-state)
+          (cons (and (boundp 'blink-cursor-mode) blink-cursor-mode t)
+                (if (boundp 'blink-cursor-interval) blink-cursor-interval 0.5)))))
+
+(defun neomacs--initialize-cursor-blink-custom (symbol value)
+  "Initialize cursor-blink custom SYMBOL without recording a spurious override.
+When SYMBOL already has a `saved-value' or `theme-value', apply it through
+`custom-initialize-reset' so the user's override is recorded and survives
+`neomacs--setup-cursor-blink'.  Otherwise bind only the default value so
+`neomacs--last-cursor-blink-sync' stays nil and `window-setup-hook' still
+mirrors `blink-cursor-mode' (including a pre-setup `(blink-cursor-mode -1)')."
+  (if (or (get symbol 'saved-value)
+          (get symbol 'theme-value))
+      (custom-initialize-reset symbol value)
+    (custom-initialize-default symbol value)))
+
 (defcustom neomacs-cursor-blink-enabled t
   "Whether the cursor blinks.
 
 Normally you want `blink-cursor-mode' instead: Neomacs mirrors that variable
 into the renderer, so this follows it.  Setting this directly overrides the
-mirror until `blink-cursor-mode' next changes."
+mirror until `blink-cursor-mode' or `blink-cursor-interval' next changes."
   :type 'boolean
   :group 'neomacs-cursor
+  :initialize #'neomacs--initialize-cursor-blink-custom
   :set (lambda (symbol value)
          (set-default symbol value)
+         (neomacs--record-cursor-blink-override)
          (neomacs-effects--set 'cursor-blink :enabled value)))
 
 (defcustom neomacs-cursor-blink-interval 0.5
@@ -402,9 +429,26 @@ mirror until `blink-cursor-mode' next changes."
 Mirrors `blink-cursor-interval'; see `neomacs-cursor-blink-enabled'."
   :type 'number
   :group 'neomacs-cursor
+  :initialize #'neomacs--initialize-cursor-blink-custom
   :set (lambda (symbol value)
          (set-default symbol value)
+         (neomacs--record-cursor-blink-override)
          (neomacs-effects--set 'cursor-blink :interval value)))
+
+(defcustom neomacs-cursor-follow-glyph nil
+  "Whether to draw the graphical cursor using the point glyph's font box.
+The default uses ordinary row alignment.  When non-nil, the drawn cursor
+follows the baseline and size of raised, lowered and mixed-size text.
+This affects drawing independently of cursor motion effects.
+Hollow cursors keep row alignment on text with no baseline shift.
+A window with an overlay arrow in its text area keeps row alignment.
+
+To enable glyph following in the current buffer, evaluate
+  (setq-local neomacs-cursor-follow-glyph t)
+To enable it by default in buffers without a local value, evaluate
+  (setq-default neomacs-cursor-follow-glyph t)"
+  :type 'boolean
+  :group 'neomacs-cursor)
 
 (defcustom neomacs-cursor-motion-enabled t
   "Whether the cursor slides between positions instead of jumping.

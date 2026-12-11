@@ -41,7 +41,8 @@ pub mod undo;
 pub mod visited_file_modtime;
 
 pub use buffer::{
-    Buffer, BufferId, BufferManager, BufferTextSnapshot, InsertionType, LineIndexBuild, MarkerRef,
+    Buffer, BufferId, BufferManager, BufferRecording, BufferSwitch, BufferTextSnapshot,
+    InsertionType, LineIndexBuild, MarkerRef, RawUnibyteCodingProbeGuard, RawUnibyteProbeHost,
     SavedRestrictionState, TextPropertyRoots,
 };
 #[cfg(feature = "test-support")]

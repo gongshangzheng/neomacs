@@ -592,18 +592,6 @@ impl<'a> BufferSourceEndOfBufferTailRenderContext<'a> {
         );
 
         let is_at_walk_end = self.charpos == self.walk_end;
-        if is_at_walk_end {
-            let face_metrics = self.active_face_state.metrics();
-            source_render.output_emitter().push_text_insertion_boundary(
-                layout_i64_char_pos_to_lisp_char_pos(self.charpos),
-                row_progress.x().get(),
-                row_geometry.glyph_y(0.0),
-                face_metrics.char_width(),
-                row_geometry.height().max(face_metrics.row_height()),
-                row_geometry.row(),
-                row_progress.col().get(),
-            );
-        }
 
         // Source coverage at ZV does not certify an unmeasured overlay tail.
         // If the bounded walk cannot begin that tail, preserve the distinction
@@ -638,11 +626,13 @@ impl<'a> BufferSourceEndOfBufferTailRenderContext<'a> {
         // stopping at `TO`) has no following element to ride on. When a
         // composition or display replacement overshot `walk_end` (`charpos >
         // walk_end`), do not render overlay strings anchored past `TO`.
+        let row_before_eob_overlay = row_geometry.row();
+        let mut eob_overlay_continuation = DisplayRowTransitionContinuation::Continue;
         if is_at_walk_end
             && self.overlay_policy == BufferSourceEobOverlayPolicy::Render
             && self.overlay_context.should_render(row_geometry)
         {
-            let continuation = self.overlay_context.render_eob_anchor_strings_at_text_row(
+            eob_overlay_continuation = self.overlay_context.render_eob_anchor_strings_at_text_row(
                 buffer,
                 OverlayStringRenderPositions::from_layout_i64(self.charpos, self.point_charpos),
                 self.active_face_state.resolved_face().box_type != 0,
@@ -658,8 +648,48 @@ impl<'a> BufferSourceEndOfBufferTailRenderContext<'a> {
                 face_scan,
                 self.active_face_state,
             );
-            if point_is_visible_eob && continuation == DisplayRowTransitionContinuation::Exhausted {
+            if point_is_visible_eob
+                && eob_overlay_continuation == DisplayRowTransitionContinuation::Exhausted
+            {
                 progress = BufferSourceEobTailProgress::OverlayRowsExhausted;
+            }
+        }
+
+        // Publish the EOB insertion boundary AFTER any EOB overlay strings so
+        // `posn-at-point` at `(point-max)` and clicks past the overlay string
+        // land at GNU's `IT_EOB` pen with `posn-string = nil` rather than on
+        // the overlay string's first glyph. When an EOB overlay string opened a
+        // virtual continuation row (`row > row_before_eob_overlay`), publish a
+        // sourceless insertion boundary so `current_row_has_output()` and
+        // virtual row `start_buffer_pos`/`end_buffer_pos` stay unchanged
+        // (preserving `resize_mini_window`, `TextExtent`, and
+        // `motion_overlay_eob_test`) while still resolving `(posn-at-point
+        // (point-max))` and `pos-visible-in-window-p` even after trailing `\n`.
+        if is_at_walk_end && eob_overlay_continuation == DisplayRowTransitionContinuation::Continue
+        {
+            let face_metrics = self.active_face_state.metrics();
+            if row_geometry.row() > row_before_eob_overlay {
+                source_render
+                    .output_emitter()
+                    .push_sourceless_text_insertion_boundary(
+                        layout_i64_char_pos_to_lisp_char_pos(self.charpos),
+                        row_progress.x().get(),
+                        row_geometry.glyph_y(0.0),
+                        face_metrics.char_width(),
+                        row_geometry.height().max(face_metrics.row_height()),
+                        row_geometry.row(),
+                        row_progress.col().get(),
+                    );
+            } else {
+                source_render.output_emitter().push_text_insertion_boundary(
+                    layout_i64_char_pos_to_lisp_char_pos(self.charpos),
+                    row_progress.x().get(),
+                    row_geometry.glyph_y(0.0),
+                    face_metrics.char_width(),
+                    row_geometry.height().max(face_metrics.row_height()),
+                    row_geometry.row(),
+                    row_progress.col().get(),
+                );
             }
         }
 
@@ -1259,7 +1289,7 @@ impl<'a> BufferSourceHscrollSkipRenderContext<'a> {
                 // skip, src/xdisp.c:25857).
                 source_render
                     .output_emitter()
-                    .note_row_walk_start(LispCharPos1::new(hscroll_start.charpos() + 1));
+                    .note_row_hscroll_start(LispCharPos1::new(hscroll_start.charpos() + 1));
                 progress.apply_source_position(jumped);
                 return DisplayRowTransitionContinuation::Continue;
             }
@@ -1322,7 +1352,7 @@ impl<'a> BufferSourceHscrollSkipRenderContext<'a> {
         // START and never its END; only the first one takes.
         source_render
             .output_emitter()
-            .note_row_walk_start(LispCharPos1::new(hscroll_action.end_charpos()));
+            .note_row_hscroll_start(LispCharPos1::new(hscroll_action.end_charpos()));
 
         if hscroll_action.is_line_break() {
             progress.reset_physical_line_tabs();
@@ -2064,12 +2094,7 @@ impl<'a> BufferSourceInvisibleTextRenderContext<'a> {
             return BufferSourceInvisibleTextRenderOutcome::RenderBoundaryOverlayStrings;
         }
 
-        // A hidden prefix belongs to the source coverage of this row even
-        // though it contributes no glyph. Preserve the walk's start before
-        // advancing the source, just as for horizontally clipped text.
-        source_render
-            .output_emitter()
-            .note_row_walk_start(layout_i64_char_pos_to_lisp_char_pos(progress.charpos()));
+        let invisible_start = layout_i64_char_pos_to_lisp_char_pos(progress.charpos());
         let action = source_walk
             .consume_invisible_checkpoint(
                 buffer,
@@ -2081,6 +2106,18 @@ impl<'a> BufferSourceInvisibleTextRenderContext<'a> {
         let BufferSourceInvisibleTextScanAction::Hidden(hidden_text) = action else {
             return BufferSourceInvisibleTextRenderOutcome::Visible;
         };
+        // A hidden prefix belongs to the source coverage of this row even
+        // though it contributes no glyph. Record the walk's start ONLY when
+        // text was actually hidden, tagging it as an invisible prefix rather
+        // than hscroll so `pos-visible-in-window-p` overshoots to the row's
+        // first visible glyph (GNU `src/xdisp.c:1808-1813`).
+        let invisible_end = layout_i64_char_pos_to_lisp_char_pos(progress.charpos());
+        source_render
+            .output_emitter()
+            .note_row_invisible_prefix_start(invisible_start);
+        source_render
+            .output_emitter()
+            .note_invisible_fontification_stop(invisible_start, invisible_end);
 
         let ellipsis_text = crate::neovm_bridge::buffer_invisible_ellipsis_text(buffer);
         let first_ellipsis_char = ellipsis_text
@@ -2641,7 +2678,7 @@ pub(crate) enum DisplayRowEnd {
     /// line, consuming no buffer character.
     DisplayStringNewline {
         cell: Option<DisplayRowTerminatorCell>,
-        string_pos: Option<(u32, u32)>,
+        string_pos: Option<crate::window_output::DisplayStringGlyphPos>,
     },
 }
 
@@ -2975,11 +3012,37 @@ impl<'a> BufferSourceLineBreakRenderRequest<'a> {
             &mut progress,
         );
 
+        // GNU `set_iterator_to_next` (`src/xdisp.c:8904-8909`) calls
+        // `reseat_at_next_visible_line_start` (`src/xdisp.c:7913-7934`) to skip
+        // lines hidden by `selective-display > 0` BEFORE `display_line` opens
+        // the next row (`row->start = it->start`, `src/xdisp.c:25875`). Run the
+        // skip here so the new row's `begin.start_charpos` / `walk_start` and
+        // `row_source_start` start at the next visible line (or ZV), never at
+        // the hidden indented line, while text-property invisibility and empty
+        // `'display ""` at BOL remain part of the new row.
+        if !self.string_newline_row_end {
+            source_walk
+                .consume_hidden_indented_lines_after_line_break(
+                    BufferSourceSelectiveDisplayContext::new(
+                        context.text,
+                        context.selective_display,
+                        context.tab_width,
+                    ),
+                    progress.source_position(),
+                    row_carryover.line_numbers,
+                )
+                .apply_to_progress(&mut progress);
+        }
+        let synced_charpos = buffer
+            .layout_emacs_byte_pos_to_char_pos(EmacsBytePos::new(
+                context.text_start_byte + progress.source_position().byte_idx(),
+            ))
+            .get() as i64;
         let line_break_transition = DisplayRowLineBreakTransitionPlan::line_break();
         if self.string_newline_row_end {
             source_render.mark_text_row_ends_in_newline_from_string();
         }
-        let next_row_start = self.next_row_start_charpos.unwrap_or(progress.charpos());
+        let next_row_start = self.next_row_start_charpos.unwrap_or(synced_charpos);
         let row_transition = DisplayRowTextWindowEmitContext::from_source_render(
             context.row_geometry_defaults,
             context.display_text_row_base,
@@ -2999,11 +3062,6 @@ impl<'a> BufferSourceLineBreakRenderRequest<'a> {
             progress.row_progress_mut().col_mut(),
         );
 
-        let synced_charpos = buffer
-            .layout_emacs_byte_pos_to_char_pos(EmacsBytePos::new(
-                context.text_start_byte + progress.source_position().byte_idx(),
-            ))
-            .get() as i64;
         let mut synced_source_position = progress.source_position();
         let continuation = line_break_action.apply_after_line_break_row_transition(
             row_transition,
@@ -3022,18 +3080,6 @@ impl<'a> BufferSourceLineBreakRenderRequest<'a> {
         if continuation.should_break() {
             return continuation;
         }
-
-        source_walk
-            .consume_hidden_indented_lines_after_line_break(
-                BufferSourceSelectiveDisplayContext::new(
-                    context.text,
-                    context.selective_display,
-                    context.tab_width,
-                ),
-                progress.source_position(),
-                row_carryover.line_numbers,
-            )
-            .apply_to_progress(&mut progress);
         // Preserve query-only short-circuiting. A normal walk asks for this
         // proof only at a prepared earlier frontier, before any next-row work.
         use crate::incremental_layout::edit_sync::{

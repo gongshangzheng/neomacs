@@ -426,6 +426,59 @@ fn test_format_mode_line_eval_uses_window_buffer_instead_of_current_buffer() {
 }
 
 #[test]
+fn test_format_mode_line_omitted_buffer_uses_selected_window_buffer_and_point() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = interactive_context();
+    let selected_buf = eval.edit.buffers.create_buffer("*selected-win*");
+    let other_buf = eval.edit.buffers.create_buffer("*other-current*");
+    eval.edit
+        .buffers
+        .get_mut(selected_buf)
+        .expect("selected buf")
+        .insert("alpha\nbeta\ngamma\n");
+    eval.edit
+        .buffers
+        .get_mut(selected_buf)
+        .expect("selected buf")
+        .goto_emacs_byte_pos(neovm_edit::buffer::EmacsBytePos::new(8));
+    eval.edit
+        .buffers
+        .get_mut(other_buf)
+        .expect("other buf")
+        .insert("x");
+    eval.edit
+        .buffers
+        .get_mut(other_buf)
+        .expect("other buf")
+        .goto_emacs_byte_pos(neovm_edit::buffer::EmacsBytePos::new(0));
+    let _frame_id =
+        eval.frame_manager_mut()
+            .create_frame("xdisp-default-win", 80, 24, selected_buf);
+    eval.edit.buffers.set_current(other_buf);
+
+    let implicit_name = builtin_format_mode_line_ctx(&mut eval, &[Value::string("%b")]).unwrap();
+    assert_eq!(implicit_name, Value::string("*selected-win*"));
+    assert_eq!(eval.edit.buffers.current_buffer_id(), Some(other_buf));
+
+    let implicit_lc = builtin_format_mode_line_ctx(&mut eval, &[Value::string("%l:%c")]).unwrap();
+    assert_eq!(implicit_lc, Value::string("2:2"));
+    assert_eq!(eval.edit.buffers.current_buffer_id(), Some(other_buf));
+
+    let explicit_current = builtin_format_mode_line_ctx(
+        &mut eval,
+        &[
+            Value::string("%b %l:%c"),
+            Value::NIL,
+            Value::NIL,
+            Value::make_buffer(other_buf),
+        ],
+    )
+    .unwrap();
+    assert_eq!(explicit_current, Value::string("*other-current* 1:0"));
+    assert_eq!(eval.edit.buffers.current_buffer_id(), Some(other_buf));
+}
+
+#[test]
 fn test_format_mode_line_in_state_uses_buffer_local_symbols_and_restores_buffer() {
     crate::test_utils::init_test_tracing();
     let mut eval = interactive_context();
@@ -4672,6 +4725,7 @@ fn test_window_line_height_eval_returns_live_gui_row_metrics() {
             )),
             end_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::from_one_based_usize(end)),
             end_source: Default::default(),
+            leading_skip: Default::default(),
             fringe: Default::default(),
         };
         let frame = eval.frame_manager_mut().get_mut(frame_id).expect("frame");
@@ -4755,6 +4809,7 @@ fn test_window_line_height_eval_uses_exact_chrome_rows() {
                             start_buffer_pos: None,
                             end_buffer_pos: None,
                             end_source: Default::default(),
+                            leading_skip: Default::default(),
                             fringe: Default::default(),
                         },
                         crate::window::DisplayRowSnapshot {
@@ -4770,6 +4825,7 @@ fn test_window_line_height_eval_uses_exact_chrome_rows() {
                             start_buffer_pos: None,
                             end_buffer_pos: None,
                             end_source: Default::default(),
+                            leading_skip: Default::default(),
                             fringe: Default::default(),
                         },
                         crate::window::DisplayRowSnapshot {
@@ -4785,6 +4841,7 @@ fn test_window_line_height_eval_uses_exact_chrome_rows() {
                             start_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(1)),
                             end_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(3)),
                             end_source: Default::default(),
+                            leading_skip: Default::default(),
                             fringe: Default::default(),
                         },
                         crate::window::DisplayRowSnapshot {
@@ -4800,6 +4857,7 @@ fn test_window_line_height_eval_uses_exact_chrome_rows() {
                             start_buffer_pos: None,
                             end_buffer_pos: None,
                             end_source: Default::default(),
+                            leading_skip: Default::default(),
                             fringe: Default::default(),
                         },
                     ],
@@ -4893,6 +4951,7 @@ fn test_window_line_height_eval_reports_text_rows_from_the_window_top_like_gnu()
                     start_buffer_pos: None,
                     end_buffer_pos: None,
                     end_source: Default::default(),
+                    leading_skip: Default::default(),
                     fringe: Default::default(),
                 },
                 crate::window::DisplayRowSnapshot {
@@ -4908,6 +4967,7 @@ fn test_window_line_height_eval_reports_text_rows_from_the_window_top_like_gnu()
                     start_buffer_pos: None,
                     end_buffer_pos: None,
                     end_source: Default::default(),
+                    leading_skip: Default::default(),
                     fringe: Default::default(),
                 },
                 crate::window::DisplayRowSnapshot {
@@ -4923,6 +4983,7 @@ fn test_window_line_height_eval_reports_text_rows_from_the_window_top_like_gnu()
                     start_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(1)),
                     end_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(3)),
                     end_source: Default::default(),
+                    leading_skip: Default::default(),
                     fringe: Default::default(),
                 },
                 crate::window::DisplayRowSnapshot {
@@ -4938,6 +4999,7 @@ fn test_window_line_height_eval_reports_text_rows_from_the_window_top_like_gnu()
                     start_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(4)),
                     end_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(6)),
                     end_source: Default::default(),
+                    leading_skip: Default::default(),
                     fringe: Default::default(),
                 },
             ],
@@ -5057,6 +5119,7 @@ fn test_posn_at_point_eval_uses_exact_redisplay_snapshot() {
                         start_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(5)),
                         end_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(5)),
                         end_source: Default::default(),
+                        leading_skip: Default::default(),
                         fringe: Default::default(),
                     }],
                     ..crate::window::WindowDisplaySnapshot::default()
@@ -5153,6 +5216,7 @@ fn test_posn_at_point_reports_text_area_relative_y_below_window_chrome() {
                 start_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(1)),
                 end_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(1)),
                 end_source: Default::default(),
+                leading_skip: Default::default(),
                 fringe: Default::default(),
             }],
             ..crate::window::WindowDisplaySnapshot::default()
@@ -5275,6 +5339,7 @@ fn posn_at_point_recomputes_a_terminal_window_redisplay_has_not_drawn_yet() {
                     start_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(1)),
                     end_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(1)),
                     end_source: Default::default(),
+                    leading_skip: Default::default(),
                     fringe: Default::default(),
                 }],
                 ..crate::window::WindowDisplaySnapshot::default()
@@ -5734,6 +5799,7 @@ fn test_posn_at_x_y_eval_uses_exact_redisplay_snapshot() {
                 start_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(5)),
                 end_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(5)),
                 end_source: Default::default(),
+                leading_skip: Default::default(),
                 fringe: Default::default(),
             }],
             ..crate::window::WindowDisplaySnapshot::default()
@@ -5844,6 +5910,7 @@ fn fixture_text_row(
             start_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(pos)),
             end_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(pos)),
             end_source: Default::default(),
+            leading_skip: Default::default(),
             fringe: Default::default(),
         },
     )
@@ -5865,6 +5932,7 @@ fn fixture_chrome_row(row: i64, y: i64, width: i64) -> crate::window::DisplayRow
         start_buffer_pos: None,
         end_buffer_pos: None,
         end_source: Default::default(),
+        leading_skip: Default::default(),
         fringe: Default::default(),
     }
 }
@@ -7608,6 +7676,7 @@ fn test_posn_at_point_eval_returns_nil_outside_visible_snapshot_span() {
                 start_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(10)),
                 end_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(14)),
                 end_source: Default::default(),
+                leading_skip: Default::default(),
                 fringe: Default::default(),
             }],
             ..crate::window::WindowDisplaySnapshot::default()
@@ -7733,6 +7802,7 @@ fn test_posn_at_point_eval_returns_nil_for_positions_missing_entire_visible_row(
                     start_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(1)),
                     end_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(1)),
                     end_source: Default::default(),
+                    leading_skip: Default::default(),
                     fringe: Default::default(),
                 },
                 crate::window::DisplayRowSnapshot {
@@ -7748,6 +7818,7 @@ fn test_posn_at_point_eval_returns_nil_for_positions_missing_entire_visible_row(
                     start_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(4)),
                     end_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(4)),
                     end_source: Default::default(),
+                    leading_skip: Default::default(),
                     fringe: Default::default(),
                 },
             ],
@@ -8775,6 +8846,7 @@ fn fringe_bitmaps_at_pos_fixture() -> (Context, crate::window::FrameId) {
             start_buffer_pos: Some(LispCharPos1::new(start as i64)),
             end_buffer_pos: Some(LispCharPos1::new(end as i64)),
             end_source: Default::default(),
+            leading_skip: Default::default(),
             fringe,
         }
     };

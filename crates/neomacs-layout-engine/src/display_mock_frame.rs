@@ -53,6 +53,7 @@ pub(crate) fn resolved_mock_face(
         resolved.use_default_background = face.use_default_background;
         resolved.font_family = face.font_family.clone();
         resolved.font_foundry = face.font_foundry.clone();
+        resolved.font_fontset = face.font_fontset.clone();
         resolved.font_weight = face.font_weight;
         let slant = face
             .font_slant
@@ -281,6 +282,7 @@ fn render_mock_display_area(request: MockDisplayAreaRenderRequest<'_>) {
     let mut executor = DisplayRowRenderExecutor::new(
         font_metrics,
         DisplayRowMeasurementMode::LogicalCells,
+        crate::types::OverlineMargin::ZERO,
         face_resolver,
         None,
         face_ids,

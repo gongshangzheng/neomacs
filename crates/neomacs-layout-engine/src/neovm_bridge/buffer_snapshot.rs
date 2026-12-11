@@ -123,6 +123,14 @@ pub(crate) struct LayoutBufferSnapshot {
     string_composition_rules: Option<neovm_core::emacs_core::composite::AutomaticCompositionRules>,
 }
 
+/// Controls whether a [`LayoutBufferSnapshot`] captures full body-walk
+/// metadata or the minimal subset needed by [`crate::incremental_layout::CursorOnlyReplay`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotCaptureMode {
+    Full,
+    CursorOnlyReplay { window_start: CharPos0 },
+}
+
 impl LayoutBufferSnapshot {
     #[cfg(test)]
     pub fn from_buffer(buffer: &Buffer) -> Self {
@@ -256,6 +264,7 @@ impl LayoutBufferSnapshot {
             SymbolMode::Bare,
             None,
             overlay_source_mode(),
+            SnapshotCaptureMode::Full,
         )
     }
 
@@ -282,6 +291,7 @@ impl LayoutBufferSnapshot {
             symbol_mode,
             Some(root_retainer),
             overlay_source_mode(),
+            SnapshotCaptureMode::Full,
         )
     }
 
@@ -307,6 +317,35 @@ impl LayoutBufferSnapshot {
             symbol_mode,
             Some(root_retainer),
             overlay_source,
+            SnapshotCaptureMode::Full,
+        )
+    }
+
+    /// Minimal capture for a [`crate::incremental_layout::CursorOnlyReplay`]
+    /// attempt. The replay installs retained body rows verbatim without walking
+    /// buffer text, so category-plist scanning, automatic-composition span
+    /// extraction, and string-composition rule cloning are skipped. If the
+    /// replay later mispredicts, the engine retries with
+    /// [`Self::from_buffer_for_window_with_symbols_and_source`].
+    pub fn for_cursor_only_replay(
+        buffer: &Buffer,
+        vars: VariableView<'_>,
+        window_start: CharPos0,
+        target: crate::display_property::DisplayPropertyTarget,
+        symbol_mode: SymbolMode,
+        root_retainer: &OwnedRootRetainer,
+        overlay_source: OverlaySourceMode,
+    ) -> Self {
+        Self::capture_window_with_symbols(
+            buffer,
+            vars,
+            None,
+            None,
+            target,
+            symbol_mode,
+            Some(root_retainer),
+            overlay_source,
+            SnapshotCaptureMode::CursorOnlyReplay { window_start },
         )
     }
 
@@ -320,6 +359,7 @@ impl LayoutBufferSnapshot {
         symbol_mode: SymbolMode,
         root_retainer: Option<&OwnedRootRetainer>,
         overlay_source: OverlaySourceMode,
+        capture_mode: SnapshotCaptureMode,
     ) -> Self {
         let obarray = vars.obarray();
         let mut snapshot = Self::capture_buffer(
@@ -331,28 +371,67 @@ impl LayoutBufferSnapshot {
             overlay_source,
         );
         snapshot.display_target = target;
-        snapshot.category_symbol_plists = match &snapshot.overlays {
-            SnapshotOverlays::Captured(overlays) => {
-                capture_layout_category_symbol_plists_from_overlays(
+        match capture_mode {
+            SnapshotCaptureMode::Full => {
+                snapshot.category_symbol_plists = match &snapshot.overlays {
+                    SnapshotOverlays::Captured(overlays) => {
+                        capture_layout_category_symbol_plists_from_overlays(
+                            buffer,
+                            &**overlays,
+                            obarray,
+                            snapshot.overlay_view_span,
+                        )
+                    }
+                    SnapshotOverlays::Live(live) => {
+                        capture_layout_category_symbol_plists_from_overlays(
+                            buffer,
+                            live,
+                            obarray,
+                            snapshot.overlay_view_span,
+                        )
+                    }
+                };
+                let (spans, capture_end) = capture_automatic_composition_spans(
                     buffer,
-                    &**overlays,
-                    obarray,
-                    snapshot.overlay_view_span,
-                )
+                    vars,
+                    &snapshot.vars,
+                    visible,
+                    symbol_mode,
+                );
+                snapshot.automatic_composition_spans = spans;
+                snapshot.automatic_composition_capture_end = capture_end;
+                snapshot.string_composition_rules =
+                    capture_string_composition_rules(buffer, vars, symbol_mode);
             }
-            SnapshotOverlays::Live(live) => capture_layout_category_symbol_plists_from_overlays(
-                buffer,
-                live,
-                obarray,
-                snapshot.overlay_view_span,
-            ),
-        };
-        let (spans, capture_end) =
-            capture_automatic_composition_spans(buffer, vars, &snapshot.vars, visible, symbol_mode);
-        snapshot.automatic_composition_spans = spans;
-        snapshot.automatic_composition_capture_end = capture_end;
-        snapshot.string_composition_rules =
-            capture_string_composition_rules(buffer, vars, symbol_mode);
+            SnapshotCaptureMode::CursorOnlyReplay { window_start } => {
+                // `shorter_face_line_at_window_start` probes the face (including
+                // category-inherited faces) at `window_start` to size the body
+                // matrix before installing retained or prepared rows. Capture
+                // only the O(1) category plists at that single position rather
+                // than scanning text-property runs or the full overlay list.
+                let start_byte = snapshot.layout_char_pos_to_emacs_byte_pos(window_start);
+                snapshot.category_symbol_plists = match &snapshot.overlays {
+                    SnapshotOverlays::Captured(overlays) => {
+                        capture_layout_category_symbol_plists_at_position(
+                            buffer,
+                            &**overlays,
+                            obarray,
+                            window_start,
+                            start_byte,
+                        )
+                    }
+                    SnapshotOverlays::Live(live) => {
+                        capture_layout_category_symbol_plists_at_position(
+                            buffer,
+                            live,
+                            obarray,
+                            window_start,
+                            start_byte,
+                        )
+                    }
+                };
+            }
+        }
         // Capture helpers above do not call Lisp or collect. Register the
         // captured versions now, before fontification can replace the live
         // sources. A cloned snapshot shares these roots until its final drop.
@@ -501,6 +580,10 @@ fn capture_layout_category_symbol_plists(
     capture_layout_category_symbol_plists_from_overlays(buffer, buffer.overlays(), obarray, None)
 }
 
+#[cfg(test)]
+pub(crate) static CATEGORY_PLIST_SCANS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Capture the category plists a layout walk can read. `overlays` is the
 /// walk's own view, so a window snapshot only visits the overlays it copied
 /// rather than every overlay in the buffer.
@@ -510,6 +593,8 @@ fn capture_layout_category_symbol_plists_from_overlays<O: OverlayRead + ?Sized>(
     obarray: &Obarray,
     span: Option<(CharPos0, CharPos0)>,
 ) -> FxHashMap<SymId, Value> {
+    #[cfg(test)]
+    CATEGORY_PLIST_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     fn remember(category: Value, obarray: &Obarray, plists: &mut FxHashMap<SymId, Value>) {
         if let Some(category_id) = category.as_bare_symbol_id() {
             neovm_core::emacs_core::symbol::SymbolPropertyRevision::observe(category_id);
@@ -562,6 +647,44 @@ fn capture_layout_category_symbol_plists_from_overlays<O: OverlayRead + ?Sized>(
         }
     }
 
+    plists
+}
+
+/// O(1) category-plist capture at a single buffer position (`window_start`),
+/// sufficient for `shorter_face_line_at_window_start` during `CursorOnlyReplay`
+/// without scanning text-property runs or walking the buffer's full overlay list.
+fn capture_layout_category_symbol_plists_at_position<O: OverlayRead + ?Sized>(
+    buffer: &Buffer,
+    overlays: &O,
+    obarray: &Obarray,
+    pos: CharPos0,
+    byte_pos: EmacsBytePos,
+) -> FxHashMap<SymId, Value> {
+    fn remember(category: Value, obarray: &Obarray, plists: &mut FxHashMap<SymId, Value>) {
+        if let Some(category_id) = category.as_bare_symbol_id() {
+            neovm_core::emacs_core::symbol::SymbolPropertyRevision::observe(category_id);
+            plists
+                .entry(category_id)
+                .or_insert_with(|| obarray.symbol_plist_id(category_id));
+        }
+    }
+
+    let category_property = Value::symbol(&crate::fixed_symbols::CATEGORY);
+    let mut plists = FxHashMap::default();
+    if pos < buffer.total_char_end_pos()
+        && buffer.text_props_property_name_presence(category_property)
+            != PropertyNamePresence::DefinitelyAbsent
+        && let Some(category) = buffer.text_props_get_property_at_char_pos(pos, category_property)
+    {
+        remember(category, obarray, &mut plists);
+    }
+    if overlays.may_contain_property(category_property) {
+        for overlay in overlays.iter_overlays_at_emacs_byte_pos(byte_pos).take(32) {
+            if let Some(category) = overlays.overlay_get_named(overlay, category_property) {
+                remember(category, obarray, &mut plists);
+            }
+        }
+    }
     plists
 }
 
@@ -743,6 +866,127 @@ mod category_capture_tests {
         assert!(
             snapshot.layout_overlay_view_start_underflow(),
             "a layout query below the span start must request the whole-buffer retry"
+        );
+    }
+
+    #[test]
+    fn absent_overlay_fast_paths_latch_range_view_underflow_914() {
+        let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+        eval.eval_str(
+            "(progn
+               (insert (make-string 240 ?a))
+               (goto-char 20)
+               (insert \"\\n\")
+               (goto-char 40)
+               (insert \"\\n\")
+               (let ((below (make-overlay 10 30)))
+                 (overlay-put below 'display \"X\")
+                 (overlay-put below 'mouse-face 'highlight)
+                 (overlay-put below 'before-string \"[\")))",
+        )
+        .unwrap();
+        let id = eval.buffer_manager().current_buffer().unwrap().id();
+        let make_captured_range_view = || {
+            let buffer = eval.buffer_manager().get(id).unwrap();
+            LayoutBufferSnapshot::from_buffer_for_window_with_symbols_and_source(
+                buffer,
+                eval.variables(),
+                Some((0, 64)),
+                Some((100, 200)),
+                crate::display_property::DisplayPropertyTarget::Graphical,
+                SymbolMode::Bare,
+                &eval.owned_root_retainer(),
+                OverlaySourceMode::Captured,
+            )
+        };
+
+        // 1. overlay_or_text_source_at (absent display property in range view)
+        let snap = make_captured_range_view();
+        let lookup = crate::neovm_bridge::LayoutCharPropertyLookup::new(
+            &snap,
+            Value::symbol(crate::fixed_symbols::DISPLAY),
+        );
+        let _ = lookup.overlay_or_text_source_at(&snap, EmacsBytePos::new(150), None);
+        assert!(!snap.layout_overlay_view_start_underflow());
+        let _ = lookup.overlay_or_text_source_at(&snap, EmacsBytePos::new(50), None);
+        assert!(
+            snap.layout_overlay_view_start_underflow(),
+            "overlay_or_text_source_at fast path below capture floor must latch underflow"
+        );
+
+        // 2. find_nth_preserved_newline_within (absent display/invisible/composition in range view)
+        let snap = make_captured_range_view();
+        let access = crate::neovm_bridge::RustBufferAccess::new(&snap);
+        let _ = access.find_nth_preserved_newline_within(150, 180, 1);
+        assert!(!snap.layout_overlay_view_start_underflow());
+        let _ = access.find_nth_preserved_newline_within(10, 60, 1);
+        assert!(
+            snap.layout_overlay_view_start_underflow(),
+            "find_nth_preserved_newline_within fast path below capture floor must latch underflow"
+        );
+
+        // 3. LayoutCharPropertyLookup::overlay_faces_at on an empty range view
+        let snap = make_captured_range_view();
+        let face_lookup = crate::neovm_bridge::LayoutCharPropertyLookup::new(
+            &snap,
+            Value::symbol(crate::fixed_symbols::FACE),
+        );
+        let _ = face_lookup.overlay_faces_at(&snap, EmacsBytePos::new(150), None);
+        assert!(!snap.layout_overlay_view_start_underflow());
+        let _ = face_lookup.overlay_faces_at(&snap, EmacsBytePos::new(50), None);
+        assert!(
+            snap.layout_overlay_view_start_underflow(),
+            "overlay_faces_at empty-view fast path below capture floor must latch underflow"
+        );
+
+        // 4. RustTextPropAccess::overlay_strings_at (absent before/after-string in range view)
+        let snap = make_captured_range_view();
+        let props = crate::neovm_bridge::RustTextPropAccess::new(&snap);
+        let _ = props.overlay_strings_at(150);
+        assert!(!snap.layout_overlay_view_start_underflow());
+        let _ = props.overlay_strings_at(50);
+        assert!(
+            snap.layout_overlay_view_start_underflow(),
+            "overlay_strings_at fast path below capture floor must latch underflow"
+        );
+    }
+
+    #[test]
+    fn category_only_overlays_preserve_display_and_newline_preservation_914() {
+        let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+        eval.eval_str(
+            "(progn
+               (insert \"abc\\ndef\\nghi\\n\")
+               (put 'cat-disp-914 'display \"REPL\")
+               (put 'cat-inv-914 'invisible t)
+               (let ((o1 (make-overlay 1 3))
+                     (o2 (make-overlay 3 6)))
+                 (overlay-put o1 'category 'cat-disp-914)
+                 (overlay-put o2 'category 'cat-inv-914)))",
+        )
+        .unwrap();
+        let id = eval.buffer_manager().current_buffer().unwrap().id();
+        let buffer = eval.buffer_manager().get(id).unwrap();
+        let snap = LayoutBufferSnapshot::from_buffer_with_obarray(buffer, eval.variables());
+
+        // Category-only overlay supplying `display` is not skipped by overlay_or_text_source_at.
+        let disp_lookup = crate::neovm_bridge::LayoutCharPropertyLookup::new(
+            &snap,
+            Value::symbol(crate::fixed_symbols::DISPLAY),
+        );
+        let src = disp_lookup
+            .overlay_or_text_source_at(&snap, EmacsBytePos::new(0), None)
+            .expect("category-only display overlay must resolve");
+        assert!(src.overlay.is_some());
+        assert_eq!(src.value.as_utf8_str(), Some("REPL"));
+
+        // Category-only overlay supplying `invisible` over byte 3's `\n` skips that
+        // newline and lands after byte 7's `\n` (byte 8) in find_nth_preserved_newline_within.
+        let access = crate::neovm_bridge::RustBufferAccess::new(&snap);
+        assert_eq!(
+            access.find_nth_preserved_newline_within(0, 12, 1),
+            Some(8),
+            "category-only invisible overlay covering byte 3 newline must skip to byte 8"
         );
     }
 
@@ -1033,12 +1277,22 @@ impl LayoutBufferView for LayoutBufferSnapshot {
         self.category_symbol_plists.get(&category_id).copied()
     }
 
+    #[cfg(test)]
     fn layout_next_text_prop_change_after_emacs_byte_pos(
         &self,
         pos: EmacsBytePos,
     ) -> Option<EmacsBytePos> {
+        super::record_next_text_prop_change_call_for_test();
         self.text_snapshot
             .next_text_prop_change_after_emacs_byte_pos(pos)
+    }
+
+    fn layout_next_text_prop_boundary_after_emacs_byte_pos(
+        &self,
+        pos: EmacsBytePos,
+    ) -> Option<EmacsBytePos> {
+        self.text_snapshot
+            .next_text_prop_boundary_after_emacs_byte_pos(pos)
     }
 
     fn layout_next_single_text_prop_change_after_emacs_byte_pos(
