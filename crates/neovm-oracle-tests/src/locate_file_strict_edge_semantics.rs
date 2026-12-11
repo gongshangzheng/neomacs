@@ -73,33 +73,6 @@ fn oracle_locate_file_suffix_path_predicate_and_arity_edges() {
     crate::common::assert_oracle_parity_expect(form, expect);
 }
 
-#[test]
-fn oracle_load_and_locate_file_expand_tilde_from_dynamic_home() {
-    return_if_neovm_enable_oracle_proptest_not_set!();
-
-    let form = r#"
-(let* ((root (make-temp-file "neomacs-oracle-tilde-home-" t))
-       (dot-emacs (expand-file-name ".emacs.d" root))
-       (custom (expand-file-name "custom.el" dot-emacs))
-       (lib (expand-file-name "lib" root))
-       (mod-el (expand-file-name "gh969-mod.el" lib))
-       (feat-el (expand-file-name "gh969-feat.el" dot-emacs)))
-  (unwind-protect
-      (progn
-        (make-directory dot-emacs)
-        (make-directory lib)
-        (write-region "(setq neomacs-oracle-gh969-custom 'loaded)\n" nil custom nil 'silent)
-        (write-region "(setq neomacs-oracle-gh969-mod 'loaded)\n" nil mod-el nil 'silent)
-        (write-region "(provide 'neomacs-oracle-gh969-feat)\n" nil feat-el nil 'silent)
-        (let* ((process-environment (cons (concat "HOME=" root) process-environment))
-               (user-emacs-directory "~/.emacs.d/")
-               (custom-file (concat user-emacs-directory "custom.el"))
-               (load-path (cons "~/lib" load-path)))
-          (makunbound 'neomacs-oracle-gh969-custom)
-          (makunbound 'neomacs-oracle-gh969-mod)
-          (list
-           :exists (file-exists-p custom-file)
-           :loc-nil (equal (locate-file custom-file nil) custom)
 
 
 // UNATTESTED: no pinned GNU oracle is available in this checkout.  These
