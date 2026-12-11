@@ -791,6 +791,134 @@ fn macos_resolved_cluster_applies_backing_scale() {
     assert!((at_two.advance_width - at_one.advance_width * 2.0).abs() < 0.01);
 }
 
+/// A face that asks for italic on a regular-only family must reach the
+/// rasterizer skewed: layout normalized `selector_slant` to the upright face it
+/// opened, and the resolved-cluster path carries no cache flags, so the skew
+/// has to be re-derived here. A real italic face must stay unmodified.
+#[cfg(target_os = "macos")]
+#[test]
+fn resolved_cluster_skews_italic_face_with_upright_font() {
+    use neomacs_display_protocol::face::FaceAttributes;
+    use neomacs_display_protocol::font::FontSlantKind;
+
+    let Some(mut atlas) = try_test_atlas() else {
+        eprintln!("SKIP: no Metal device available for synthetic-italic test");
+        return;
+    };
+    let source_id = atlas
+        .font_system
+        .db()
+        .query(&fontdb::Query {
+            families: &[fontdb::Family::Name("Monaco")],
+            ..Default::default()
+        })
+        .expect("macOS supplies Monaco");
+    let (path, face_index, post_script_name) = {
+        let source_face = atlas.font_system.db().face(source_id).unwrap();
+        let path = match &source_face.source {
+            fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => path.clone(),
+            fontdb::Source::Binary(_) => panic!("Monaco is a file-backed face"),
+        };
+        (
+            path,
+            source_face.index,
+            source_face.post_script_name.clone(),
+        )
+    };
+    let identity = ResolvedFontIdentity::from_file(&path.to_string_lossy(), face_index, None);
+    let id = ResolvedFontId(92);
+    // Monaco carries an upright face only: this is the regular-only family the
+    // synthetic-italic path exists for.
+    let upright = ResolvedFont {
+        id,
+        identity: identity.clone(),
+        replay: file_replay_for(&identity),
+        family: "Monaco".to_owned(),
+        full_name: None,
+        postscript_name: Some(post_script_name),
+        weight: 400,
+        slant: FontSlantKind::Normal,
+        width: 5,
+        pixel_size: 16.0,
+        ascent_px: 12.0,
+        descent_px: 4.0,
+        space_advance_px: 8.0,
+        glyph_advance: Default::default(),
+        spacing: None,
+    };
+    let mut italic_font = upright.clone();
+    italic_font.slant = FontSlantKind::Italic;
+    atlas.install_frame_fonts(
+        &Default::default(),
+        &[(id, upright.clone())].into_iter().collect(),
+        &Default::default(),
+        &Default::default(),
+    );
+    let local_id = atlas
+        .local_fontdb_id_for(id)
+        .expect("renderer installs the exact Monaco face");
+    let glyph_id = atlas
+        .font_system
+        .get_font(local_id, fontdb::Weight::NORMAL)
+        .expect("installed Monaco face is reachable")
+        .as_swash()
+        .charmap()
+        .map('H');
+    let glyph = ResolvedGlyph {
+        resolved_font_id: id,
+        glyph_id: ResolvedGlyphId::new(u32::from(glyph_id)),
+        x: 0.0,
+        y: 0.0,
+        x_advance: 8.0,
+        cluster_start: 0,
+        cluster_end: 1,
+    };
+    let mut italic_face = Face::default();
+    italic_face.attributes.insert(FaceAttributes::ITALIC);
+    let rasterize = |atlas: &mut WgpuGlyphAtlas, face: Option<&Face>| {
+        atlas
+            .rasterize_resolved_cluster(
+                std::slice::from_ref(&glyph),
+                face,
+                16.0,
+                SubpixelBin::Zero,
+                SubpixelBin::Zero,
+                false,
+            )
+            .and_then(|outcome| match outcome {
+                super::Rasterized::Ink(mut parts) if parts.len() == 1 => Ok(parts.remove(0)),
+                _ => Err(GlyphAtlasError::RasterizeFailed),
+            })
+            .expect("rasterize the installed Monaco glyph")
+    };
+    let plain = rasterize(&mut atlas, None);
+    let skewed = rasterize(&mut atlas, Some(&italic_face));
+    assert!(plain.width > 0 && plain.height > 0);
+    assert!(
+        skewed.pixel_data.iter().any(|&byte| byte > 0),
+        "synthetic italic must produce ink"
+    );
+    assert_ne!(
+        skewed.pixel_data, plain.pixel_data,
+        "an italic face on an upright font must be skewed, not served upright"
+    );
+    // The advance contract is unchanged: skew is a raster transform.
+    assert!((skewed.advance_width - plain.advance_width).abs() < 0.01);
+
+    // A font that really is italic must not be skewed a second time.
+    atlas.install_frame_fonts(
+        &Default::default(),
+        &[(id, italic_font)].into_iter().collect(),
+        &Default::default(),
+        &Default::default(),
+    );
+    let already_italic = rasterize(&mut atlas, Some(&italic_face));
+    assert_eq!(
+        already_italic.pixel_data, plain.pixel_data,
+        "a real italic face must not receive the synthetic skew"
+    );
+}
+
 #[test]
 fn frame_font_installation_invalidates_atlas_on_catalog_generation_change() {
     let Some((_, _, mut atlas)) = try_test_device_and_atlas() else {

@@ -2758,6 +2758,19 @@ impl WgpuGlyphAtlas {
         found
     }
 
+    /// Whether this glyph must be rasterized with a synthetic italic skew.
+    ///
+    /// Nothing upstream can supply the bit: the resolved-cluster path carries
+    /// glyph ids, not cache flags, and layout already normalized the face's
+    /// requested style to the upright face it actually opened (`selector_slant`
+    /// comes from the selected platform font). A face that asks for italic on a
+    /// family whose only face is upright therefore reaches this point with
+    /// `ResolvedFont::slant == Normal`; skewing at raster time restores the
+    /// requested style without changing glyph ids or advances.
+    fn synthetic_italic(face: Option<&Face>, font: &ResolvedFont) -> bool {
+        face.is_some_and(Face::is_italic) && font.slant == FontSlantKind::Normal
+    }
+
     /// Rasterize a layout-shaped cluster from its exact (font, glyph id)
     /// pairs — no shaping, no font selection on the render thread. Positions
     /// and advances arrive in logical pixels and are scaled here.
@@ -2800,7 +2813,11 @@ impl WgpuGlyphAtlas {
                             x_bin,
                             y_bin,
                             font_weight: fontdb::Weight(font.weight),
-                            flags: CacheKeyFlags::empty(),
+                            flags: if Self::synthetic_italic(face, &font) {
+                                CacheKeyFlags::FAKE_ITALIC
+                            } else {
+                                CacheKeyFlags::empty()
+                            },
                         };
                         let image = self.glyph_image(
                             cache_key,
