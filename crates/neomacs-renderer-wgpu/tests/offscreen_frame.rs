@@ -958,6 +958,7 @@ fn ime_preedit_cjk_background_covers_the_shaped_run() {
     h.renderer.render_ime_preedit(
         &h.view,
         preedit,
+        None,
         cursor_x,
         cursor_y,
         24.0,
@@ -1031,6 +1032,7 @@ fn ime_preedit_follows_the_published_baseline() {
             h.renderer.render_ime_preedit(
                 &h.view,
                 "nihao",
+                None,
                 8.0,
                 8.0,
                 40.0,
