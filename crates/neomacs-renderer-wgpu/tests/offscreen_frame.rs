@@ -14,6 +14,8 @@ use std::sync::Arc;
 use neomacs_display_protocol::face::BoxVerticalEdges;
 #[path = "offscreen_frame/fade_edges_test.rs"]
 mod fade_edges_test;
+#[path = "offscreen_frame/ime_cjk_preedit_diag_test.rs"]
+mod ime_cjk_preedit_diag_test;
 #[path = "offscreen_frame/menu_test.rs"]
 mod menu_test;
 #[path = "offscreen_frame/opacity_test.rs"]

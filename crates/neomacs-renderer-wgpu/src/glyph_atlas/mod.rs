@@ -340,6 +340,28 @@ impl ComposedGlyphLookup {
     }
 }
 
+/// Diagnostic IME-preedit logging, gated by the marker file
+/// `/private/tmp/ime-diag-on` and appended to `/private/tmp/ime-preedit-diag.log`.
+/// Used by the Doubao CJK preedit-stacking investigation; no-op when the marker
+/// is absent.  Remove once that investigation closes.
+pub fn ime_diag_enabled() -> bool {
+    std::path::Path::new("/private/tmp/ime-diag-on").exists()
+}
+
+pub fn ime_diag_log(line: &str) {
+    if !ime_diag_enabled() {
+        return;
+    }
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/private/tmp/ime-preedit-diag.log")
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 impl<T> Rasterized<T> {
     fn map<U>(self, map: impl FnOnce(T) -> U) -> Rasterized<U> {
         match self {
@@ -1035,7 +1057,7 @@ impl WgpuGlyphAtlas {
         let mut first_failure = None;
         let mut total_advance = 0.0;
 
-        for run in buffer.layout_runs() {
+        for (run_idx, run) in buffer.layout_runs().enumerate() {
             for glyph in run.glyphs.iter() {
                 let advance_w = glyph.w * self.scale_factor;
                 let physical_glyph = glyph.physical((0.0, 0.0), self.scale_factor);
@@ -1119,6 +1141,23 @@ impl WgpuGlyphAtlas {
                     // Single glyphs have pen x == 0, so they are unaffected.
                     let bearing_x = physical_glyph.x as f32 + image.left as f32;
                     let bearing_y = image.top as f32;
+
+                    // DIAG (doubao CJK preedit stacking): per-run pen x report.  Gated by the
+                    // `/private/tmp/ime-diag-on` marker; see `ime_diag_log`.
+                    if ime_diag_enabled() {
+                        ime_diag_log(&format!(
+                            "rasterize_text text={text:?} run={run_idx} glyph=[{}..{}] glyph.x={:.2} glyph.w={:.2} physical.x={} image.left={} bearing_x={:.2} width={} font={:?}",
+                            glyph.start,
+                            glyph.end,
+                            glyph.x,
+                            glyph.w,
+                            physical_glyph.x,
+                            image.left,
+                            bearing_x,
+                            width,
+                            cache_key.font_id
+                        ));
+                    }
 
                     let font_family_str = face.map(|f| f.font_family.as_ref()).unwrap_or("(none)");
                     tracing::debug!(

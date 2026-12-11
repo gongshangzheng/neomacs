@@ -2,7 +2,7 @@
 
 use super::super::glyph_atlas::{
     AnyAtlasEntry, ComposedGlyphLookup, GlyphAtlasHandle, GlyphKey, GlyphMaterialKind,
-    SubpixelRequest, WgpuGlyphAtlas, glyph_font_identity,
+    SubpixelRequest, WgpuGlyphAtlas, glyph_font_identity, ime_diag_enabled, ime_diag_log,
 };
 use super::super::vertex::{GlyphVertex, RectVertex, RoundedRectVertex, Uniforms};
 use super::TitleFadeEntry;
@@ -1035,6 +1035,33 @@ impl WgpuRenderer {
             px,
             self.scale_factor,
         );
+        // DIAG (doubao CJK preedit stacking): handle shape + laid-out xs.  Gated by the
+        // `/private/tmp/ime-diag-on` marker; see `ime_diag_log`.
+        if ime_diag_enabled() {
+            let rects: Vec<String> = shaped_preedit
+                .iter()
+                .map(|h| {
+                    let r = h.entry.rect();
+                    let m = h.entry.metrics();
+                    format!(
+                        "{}x{}@bearing({:.1},{:.1})",
+                        r.width(),
+                        r.height(),
+                        m.bearing_x,
+                        m.bearing_y
+                    )
+                })
+                .collect();
+            ime_diag_log(&format!(
+                "render_ime_preedit text={preedit_text:?} handles={} advances={:?} rects={rects:?} glyph_xs={glyph_xs:?} scale_factor={} preedit_width={preedit_width:.2}",
+                shaped_preedit.len(),
+                shaped_preedit
+                    .iter()
+                    .map(|h| h.advance_width.round())
+                    .collect::<Vec<_>>(),
+                self.scale_factor
+            ));
+        }
         let mut overlay_glyphs: Vec<(GlyphAtlasHandle, f32, f32, [f32; 4])> = shaped_preedit
             .into_iter()
             .zip(glyph_xs)
